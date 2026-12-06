@@ -1,15 +1,69 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { apply, name } from '../src/index.js'
+import { DEFAULT_DISCORD_SETTINGS } from '../src/settings.js'
 import { DISCORD_SETTINGS_NAMESPACE } from '../src/settings-namespace.js'
+import { THREAD_BINDINGS_TABLE } from '../src/state/domain.js'
+import type { DshSystemPromptContribution, DshSystemPromptFace } from '../src/features/discord-guidance.js'
 
 type DocumentListener = (ns: unknown, revision: number) => void
 
-function fakeHostContext() {
+/** Minimal durable table stand-in: the composition reads and binds through it. */
+function fakeDurableTable() {
+  const rows = new Map<string, unknown>()
+  return {
+    rows,
+    get: (key: string) => rows.get(key),
+    keys: () => rows.keys(),
+    entries: () => rows.entries(),
+    bind: (key: string, value: unknown) => {
+      rows.set(key, value)
+      return Promise.resolve({ ok: true })
+    },
+    delete: (key: string) => Promise.resolve(rows.delete(key)),
+  }
+}
+
+/**
+ * Minimal storage domain so the composition reaches its wiring region. The
+ * thread-binding table can be pre-seeded with session ids, which is what the
+ * live membership scan (`boundSessionIdSet`) reads on every assembly.
+ */
+function fakeStorageDomain(boundSessionIds: ReadonlyArray<string> = []) {
+  const tables = new Map<string, ReturnType<typeof fakeDurableTable>>()
+  const table = (name: string) => {
+    let existing = tables.get(name)
+    if (existing === undefined) {
+      existing = fakeDurableTable()
+      tables.set(name, existing)
+    }
+    return existing
+  }
+  const threadTable = table(THREAD_BINDINGS_TABLE)
+  boundSessionIds.forEach((sessionId, index) => {
+    threadTable.rows.set(`app-1:333333333333333333:thread-${String(index)}`, {
+      sessionId,
+      workspaceId: 'ws-1',
+      createdBy: 'user-1',
+      createdAtMs: 1,
+    })
+  })
+  return { table, close: () => Promise.resolve(), tables }
+}
+
+function fakeHostContext(options: {
+  systemPrompt?: DshSystemPromptFace
+  boundSessionIds?: ReadonlyArray<string>
+} = {}) {
   const handlers = new Map<string, DocumentListener[]>()
+  const domain = fakeStorageDomain(options.boundSessionIds)
+  const storageDomain = { open: () => Promise.resolve(domain) }
   const ctx = {
     inject: vi.fn(),
-    logger: { debug: vi.fn() },
+    logger: { debug: vi.fn(), warn: vi.fn() },
+    // The composition reads this service as a context property (as real
+    // Cordis proxies expose it); every other service rides ctx.get.
+    storageDomain,
     on: vi.fn((event: string, listener: DocumentListener) => {
       const list = handlers.get(event) ?? []
       list.push(listener)
@@ -20,12 +74,16 @@ function fakeHostContext() {
       sessionController: { prompt: () => {}, create: () => {}, list: () => {}, cancel: () => {}, updateQueue: () => {}, selectModel: () => {}, modelCatalog: () => {}, follow: () => {}, control: () => {}, resolveAgent: () => {} }, workspaceController: { follow: () => {} }, sessionQuery: { observeSession: () => {} }, webServer: { register: () => {} }, commands: { execute: () => {} }, permissionPresets: { catalog: () => {} },
       credentials: { resolve: () => {}, describe: () => {}, set: () => {}, unset: () => {} },
       settings: { describe: () => [], update: () => {} },
-      storageDomain: { open: () => {} },
+      storageDomain,
+      systemPrompt: options.systemPrompt,
+      approval: { request: () => Promise.resolve() },
+      userQuestions: { ask: () => Promise.resolve() },
       connection: { rpc: { handle: () => () => {} }, requestRejection: () => {} },
     })[serviceName],
-    effect: vi.fn(),
+    // Execute the effect body so a registration inside composition runs.
+    effect: vi.fn((execute: () => unknown) => execute()),
   }
-  return { ctx, handlers }
+  return { ctx, handlers, domain }
 }
 
 describe('package scaffold', () => {
@@ -48,5 +106,49 @@ describe('package scaffold', () => {
       enabled: false,
       allowedGuildCount: 0,
     }))
+  })
+
+  it('boots without the systemPrompt service and logs one service-absent diagnostic', async () => {
+    // ISSUE-3 / RT-04: the shipped path discovers systemPrompt through an
+    // optional ctx.get, so a host without that service must still boot — and
+    // say once, on the record, that the directive could not be registered.
+    const { ctx } = fakeHostContext()
+    expect(() => { apply(ctx as never) }).not.toThrow()
+
+    await vi.waitFor(() => {
+      const events = ctx.logger.debug.mock.calls.map(([message]) => message as { event?: string })
+      expect(events.filter(message => message.event === 'discord_guidance_service_absent')).toHaveLength(1)
+    })
+  })
+
+  it('registers the guidance section and gates it on the live binding table', async () => {
+    // The wiring half of ISSUE-3: registration goes through ctx.effect, the
+    // gate reads the live settings snapshot, and membership is re-derived
+    // from the thread-binding table on every assembly (RT-03).
+    const contributions: DshSystemPromptContribution[] = []
+    const systemPrompt: DshSystemPromptFace = {
+      context: (contribution) => {
+        contributions.push(contribution)
+        return () => {}
+      },
+    }
+    const { ctx, domain } = fakeHostContext({ systemPrompt, boundSessionIds: ['session-discord'] })
+    apply(ctx as never, { ...DEFAULT_DISCORD_SETTINGS, enabled: true } as never)
+
+    await vi.waitFor(() => { expect(contributions).toHaveLength(1) })
+    const contribution = contributions[0]
+    expect(contribution?.name).toBe('discord:channel-guidance')
+    expect(contribution?.order).toBe(220)
+    const text = contribution?.text
+    if (typeof text !== 'function') throw new Error('guidance text callback missing')
+
+    const bound = text({ agent: { session: { id: 'session-discord' } } })
+    expect(bound).toContain('Discord')
+    expect(text({ agent: { session: { id: 'session-web' } } })).toBe('')
+
+    // Retire the binding: the very next assembly sees the live table without
+    // the session, so the directive stops (a cached reverse set would leak).
+    domain.table(THREAD_BINDINGS_TABLE).rows.clear()
+    expect(text({ agent: { session: { id: 'session-discord' } } })).toBe('')
   })
 })

@@ -58,6 +58,12 @@ export interface AskWiringDeps {
   /** The durable thread binding's creator, when the thread is bound. */
   threadOwner(threadId: string): string | undefined
   /**
+   * Terminal-notification setting (ISSUE-4 pass-through): the ask views
+   * render their one unsuppressed variant only when this is true; the whole
+   * ask-wiring control flow is untouched.
+   */
+  notificationsEnabled(): boolean
+  /**
    * Post one rendered control message into the ask's thread. `stored` is
    * true only when Discord accepted the message and returned its id;
    * otherwise `reason` carries the failure cause for the log.
@@ -181,6 +187,13 @@ export function createAskWiring(deps: AskWiringDeps): {
         toolName: input.toolName,
         reason: input.reason,
         expiresAtMs: input.expiresAtMs,
+        // ISSUE-4 pass-through: the already-resolved ask actor is the person
+        // who owes an answer before the deadline; the setting decides whether
+        // the ask is allowed to ping them.
+        notify: {
+          enabled: deps.notificationsEnabled(),
+          ...(actorUserId === '' ? {} : { invokerId: actorUserId }),
+        },
       })
       void deps.postMessage(input.threadId, payload)
         .then(sent => {
@@ -239,7 +252,15 @@ export function createAskWiring(deps: AskWiringDeps): {
           })
         return
       }
-      const payload = renderQuestionControls({ registry: deps.registry, batch })
+      const payload = renderQuestionControls({
+        registry: deps.registry,
+        batch,
+        // Same ISSUE-4 pass-through as approvals.
+        notify: {
+          enabled: deps.notificationsEnabled(),
+          ...(actorUserId === '' ? {} : { invokerId: actorUserId }),
+        },
+      })
       // Controls that never reached Discord can never be answered: cancel
       // the owning Turn now instead of letting the sweep wait out the
       // deadline with DSH's tool call hanging.

@@ -98,6 +98,25 @@ const en = {
 
   interruptedMarker: '*(interrupted)*',
 
+  // ── terminal notifications (ISSUE-4, default on) ─────────────────────
+  notifyTurnCompleted: '✅ This turn has finished — open the thread for the answer.',
+  notifyTurnFailed: (reason: string) => `⚠️ This turn failed: ${reason}`,
+  notifyApprovalPending: '🔔 Approval required — open the thread to allow or reject.',
+  notifyQuestionPending: '❓ Questions need answers — open the thread to respond.',
+  notifyMention: (userId: string) => `<@${userId}>`,
+
+  // ── present() file delivery (ISSUE-2, default off) ──────────────────
+  fileDeliveryCaption: (count: number) =>
+    `📎 ${String(count)} ${count === 1 ? 'file' : 'files'}`,
+  fileDeliveryRefused: (names: string, count: number) =>
+    `⚠️ ${String(count)} presented ${count === 1 ? 'file was' : 'files were'} not attached: ${names}`,
+  fileDeliveryRootUnavailable:
+    '⚠️ Could not attach the presented file(s): the session working directory could not be confirmed. They remain available in the DSH web app.',
+  fileDeliveryUnconfirmed:
+    '⚠️ File upload outcome unknown — Discord did not confirm it. The files were not resent to avoid duplicates; check the thread or the DSH web app.',
+  fileDeliveryRejected:
+    "⚠️ Discord rejected the presented file upload (the files may exceed Discord's limits). They remain available in the DSH web app.",
+
   progressThinking: '⏳ Thinking…',
   progressThinkingStep: (step: number) => `⏳ Thinking… (step ${String(step)})`,
   progressWriting: '✍️ Writing the answer…',

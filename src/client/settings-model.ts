@@ -55,6 +55,13 @@ export function createSettingsDraft(
     questionTimeoutMs: value.questionTimeoutMs ?? 1_800_000,
     modelSelectOperatorOnly: value.modelSelectOperatorOnly ?? false,
     permissionSelectOperatorOnly: value.permissionSelectOperatorOnly ?? true,
+    // Carried only because DiscordSettings requires them; the card has no
+    // control for either flag (ISSUE-2/ISSUE-3 control them through the
+    // profile patch).
+    discordGuidance: value.discordGuidance ?? true,
+    fileDelivery: value.fileDelivery ?? { enabled: false },
+    // Same: no card control for terminal notifications this run (ISSUE-4).
+    terminalNotifications: value.terminalNotifications ?? true,
   }
   const draft = { ...complete } as unknown as DiscordSettingsDraft
   for (const field of ID_FIELDS) {

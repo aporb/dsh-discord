@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 
 import { createComponentRegistry, type ComponentRegistry } from '../src/discord/components.js'
 import type { QuestionBatch } from '../src/features/question-store.js'
+import { DISCORD_SUPPRESS_NOTIFICATIONS_FLAG } from '../src/policy/disclosure.js'
 import {
   CUSTOM_ANSWER_VALUE,
   renderQuestionControls,
@@ -180,5 +181,41 @@ describe('question controls rendering', () => {
     const rows = view.components
     expect(rows).toHaveLength(5)
     expect(view.components.flatMap(row => row.components).filter(component => component.type === 2)).toHaveLength(0)
+  })
+})
+
+describe('question controls notification mode (ISSUE-4)', () => {
+  const INVOKER = '111111111111111111'
+
+  it('unsuppresses the ask and mentions the invoker when notifications are enabled', () => {
+    const { registry } = setup()
+    const view = renderQuestionControls({ registry, batch: batch(), notify: { enabled: true, invokerId: INVOKER } })
+    expect(view.flags).toBe(0)
+    expect(view.allowed_mentions).toEqual({ parse: ['users'] })
+    expect(view.content.endsWith(`<@${INVOKER}>`)).toBe(true)
+    expect(view.content.match(/<@/gu)).toHaveLength(1)
+    // Selects/buttons are unchanged; only the message class posture changes.
+    const selects = view.components.flatMap(row => row.components).filter(component => component.type === 3)
+    expect(selects).toHaveLength(2)
+
+    const { registry: registry2 } = setup()
+    const anonymous = renderQuestionControls({ registry: registry2, batch: batch(), notify: { enabled: true } })
+    expect(anonymous.flags).toBe(0)
+    expect(anonymous.allowed_mentions).toEqual({ parse: [] })
+    expect(anonymous.content).not.toContain('<@')
+  })
+
+  it('keeps the ask payload byte-identical when notifications are off', () => {
+    const { registry: baselineRegistry } = setup()
+    const baseline = renderQuestionControls({ registry: baselineRegistry, batch: batch() })
+    const { registry: disabledRegistry } = setup()
+    const disabled = renderQuestionControls({
+      registry: disabledRegistry,
+      batch: batch(),
+      notify: { enabled: false, invokerId: INVOKER },
+    })
+    expect(disabled).toEqual(baseline)
+    expect(disabled.flags).toBe(DISCORD_SUPPRESS_NOTIFICATIONS_FLAG)
+    expect('allowed_mentions' in disabled).toBe(false)
   })
 })

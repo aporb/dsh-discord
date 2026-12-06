@@ -160,12 +160,13 @@ export interface CompositionDeps {
     filenames: ReadonlyArray<string>
   }) => void | Promise<void>
   /**
-   * Runs once per READY: the reconciliation sweep — which also self-heals
-   * the adapter's guild surface (category, control channel, bound home
-   * channels) — and the trigger for startup mapping verification preceding
-   * accepted writes for those mappings (reconciliation spec).
+   * Runs once per successful Gateway handshake: `READY` (fresh identify) and
+   * `RESUMED` (resume handshake — connection truth just like READY). The sweep
+   * is idempotent in effect (retire only on verified absence; `track` is
+   * idempotent, `src/dsh/host-events.ts:448-459`), so a second run after a
+   * resume is the desired self-heal, not duplication.
    */
-  onReady?: () => void | Promise<void>
+  onReady?: (dispatch: 'READY' | 'RESUMED') => void | Promise<void>
   /**
    * Registry override so the composition root shares ONE registry instance
    * across the runtime and every feature handler (question controls,
@@ -341,7 +342,10 @@ export function startDiscordAdapter(deps: CompositionDeps): DiscordAdapterRuntim
   } | undefined
 
   function handleDispatch(dispatch: GatewayDispatch): void {
-    if (dispatch.t === 'READY') status.setGateway('connected')
+    // A resume handshake proves the link exactly like a fresh identify: the
+    // gateway had published the connecting observation when it scheduled the
+    // reconnect, so both dispatches restore the connected status.
+    if (dispatch.t === 'READY' || dispatch.t === 'RESUMED') status.setGateway('connected')
     const accepted = ingress?.accept(dispatch)
     if (accepted?.accepted === false && (dispatch.t === 'INTERACTION_CREATE' || dispatch.t === 'MESSAGE_CREATE')) {
       // A user-driven dispatch that dies at the gate must not vanish: from
@@ -356,10 +360,13 @@ export function startDiscordAdapter(deps: CompositionDeps): DiscordAdapterRuntim
         console.error('[dsh-discord] interaction handler failed:', cause)
       })
     }
-    if (dispatch.t === 'READY' && deps.onReady !== undefined) {
-      void Promise.resolve(deps.onReady()).catch((cause: unknown) => {
-        deps.logger?.warn('discord_ready_reconcile_failed', String(cause))
-      })
+    if (dispatch.t === 'READY' || dispatch.t === 'RESUMED') {
+      const dispatchType: 'READY' | 'RESUMED' = dispatch.t === 'READY' ? 'READY' : 'RESUMED'
+      if (deps.onReady !== undefined) {
+        void Promise.resolve(deps.onReady(dispatchType)).catch((cause: unknown) => {
+          deps.logger?.warn('discord_ready_reconcile_failed', String(cause))
+        })
+      }
     }
   }
 

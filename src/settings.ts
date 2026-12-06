@@ -7,6 +7,15 @@ export { DISCORD_SETTINGS_NAMESPACE } from './settings-namespace.js'
 
 export type DiscordVerbosity = 'text-only' | 'essential-tools' | 'full-tools'
 
+/**
+ * present()-file delivery to bound threads (ISSUE-2). Default OFF: a present
+ * tool call must not push workspace files to Discord until the operator opts
+ * in through the profile patch + reload (card toggle is a later item).
+ */
+export interface FileDeliverySettings {
+  enabled: boolean
+}
+
 export interface DiscordSettings {
   enabled: boolean
   allowedGuildIds: string[]
@@ -39,6 +48,20 @@ export interface DiscordSettings {
    * the loosened /model select vocabulary.
    */
   permissionSelectOperatorOnly: boolean
+  /**
+   * Inject the Discord channel-guidance directive into every assembly for a
+   * session currently bound to a thread (ISSUE-3). Default on; a profile
+   * patch + reload is the control surface (no card field this run).
+   */
+  discordGuidance: boolean
+  /** present()-file delivery to the bound thread; default off (ISSUE-2). */
+  fileDelivery: FileDeliverySettings
+  /**
+   * One unsuppressed message per terminal state (turn finished/failed,
+   * approval pending, question pending) with the invoker mentioned; default
+   * on (ISSUE-4). Off = today's byte-identical silent behavior.
+   */
+  terminalNotifications: boolean
 }
 
 /** The archive durations Discord's API accepts (minutes). */
@@ -63,6 +86,9 @@ export const DEFAULT_DISCORD_SETTINGS: DiscordSettings = Object.freeze({
   threadAutoArchiveMinutes: 1440,
   modelSelectOperatorOnly: false,
   permissionSelectOperatorOnly: true,
+  discordGuidance: true,
+  fileDelivery: { enabled: false },
+  terminalNotifications: true,
 })
 
 /**
@@ -96,6 +122,10 @@ export const DiscordSettingsSchema = z.object({
   questionTimeoutMs: z.number().step(1).min(30_000).max(86_400_000).default(1_800_000).volatile(),
   modelSelectOperatorOnly: z.boolean().default(false).volatile(),
   permissionSelectOperatorOnly: z.boolean().default(true).volatile(),
+  discordGuidance: z.boolean().default(true).volatile(),
+  fileDelivery: z.object({ enabled: z.boolean().default(false) })
+    .default({ enabled: false }).volatile(),
+  terminalNotifications: z.boolean().default(true).volatile(),
 })
 
 const ID_FIELDS = [
@@ -118,6 +148,17 @@ export function normalizeDiscordSettings(input: DiscordSettings): DiscordSetting
   for (const field of ID_FIELDS) {
     result[field] = normalizeIds(input[field])
   }
+  // Defensive against partial/legacy patches: only an explicit `true` opts
+  // file delivery in (default off, ISSUE-2).
+  const fileDelivery = (input as { fileDelivery?: { enabled?: unknown } }).fileDelivery
+  result.fileDelivery = { enabled: fileDelivery?.enabled === true }
+  // Defensive against partial/legacy patches: only an explicit true enables
+  // the channel-guidance directive (the schema/default keep it on otherwise).
+  result.discordGuidance = (input as { discordGuidance?: unknown }).discordGuidance === true
+  // Defensive against partial/legacy patches: only an explicit `false` turns
+  // terminal notifications off (default on, ISSUE-4).
+  const terminalNotifications = (input as { terminalNotifications?: unknown }).terminalNotifications
+  result.terminalNotifications = terminalNotifications !== false
   return result
 }
 

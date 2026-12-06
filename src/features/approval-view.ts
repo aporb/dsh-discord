@@ -12,6 +12,7 @@ import type { ComponentRegistry } from '../discord/components.js'
 import { DISCORD_SUPPRESS_NOTIFICATIONS_FLAG } from '../policy/disclosure.js'
 import { suppressMentionSyntax } from '../policy/suppress.js'
 import { toolLabel } from '../stream/tool-view.js'
+import { invokerMention } from './terminal-notify.js'
 
 /** The reason text cap; the host decides content, the adapter decides size. */
 const REASON_MAX = 300
@@ -31,6 +32,12 @@ export interface ApprovalViewInput {
   reason?: string | undefined
   /** The approval deadline; the controls expire with it (13.4). */
   expiresAtMs: number
+  /**
+   * Terminal-notification posture (ISSUE-4): when enabled the ask is
+   * unsuppressed and mentions the resolved invoker; absent/off keeps today's
+   * silent payload byte-identical.
+   */
+  notify?: { enabled: boolean; invokerId?: string } | undefined
 }
 
 export interface ApprovalButton {
@@ -42,7 +49,13 @@ export interface ApprovalButton {
 
 export interface ApprovalViewPayload {
   content: string
-  flags: typeof DISCORD_SUPPRESS_NOTIFICATIONS_FLAG
+  /** 0 when the notification mode is on; the suppression flag otherwise. */
+  flags: number
+  /**
+   * Present only in notification mode: `parse:['users']` iff the invoker
+   * mention validated, `parse:[]` otherwise. Absent = today's payload.
+   */
+  allowed_mentions?: { parse: string[] }
   components: Array<{ type: typeof ACTION_ROW; components: ApprovalButton[] }>
 }
 
@@ -62,11 +75,18 @@ export function renderApprovalControls(input: ApprovalViewInput): ApprovalViewPa
   const rejectId = registry.register({ approvalId: input.approvalId, action: 'reject', expiresAtMs: input.expiresAtMs })
 
   const reason = input.reason === undefined ? '' : `\n${boundedReason(input.reason)}`
-  const content = `Approval required — ${toolLabel(input.toolName)}${reason}`
+  const baseContent = `Approval required — ${toolLabel(input.toolName)}${reason}`
+  const notificationsOn = input.notify?.enabled === true
+  // The invoker mention is the ONLY thing appended, and only in notification
+  // mode: the ask must be able to ping the person who owes the answer before
+  // the deadline (ISSUE-4).
+  const mention = notificationsOn ? invokerMention(input.notify?.invokerId) : ''
+  const content = mention === '' ? baseContent : `${baseContent} ${mention}`
 
   return {
     content,
-    flags: DISCORD_SUPPRESS_NOTIFICATIONS_FLAG,
+    flags: notificationsOn ? 0 : DISCORD_SUPPRESS_NOTIFICATIONS_FLAG,
+    ...(notificationsOn ? { allowed_mentions: { parse: mention === '' ? [] : ['users'] } } : {}),
     components: [
       {
         type: ACTION_ROW,

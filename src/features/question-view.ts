@@ -11,6 +11,7 @@
 import type { ComponentRegistry } from '../discord/components.js'
 import { DISCORD_SUPPRESS_NOTIFICATIONS_FLAG } from '../policy/disclosure.js'
 import { suppressMentionSyntax } from '../policy/suppress.js'
+import { invokerMention } from './terminal-notify.js'
 import {
   MAX_CUSTOM_LENGTH,
   MAX_LABEL_LENGTH,
@@ -42,6 +43,12 @@ export function hasDedicatedSubmitRow(questionCount: number): boolean {
 export interface QuestionViewInput {
   registry: ComponentRegistry
   batch: QuestionBatch
+  /**
+   * Terminal-notification posture (ISSUE-4): when enabled the ask is
+   * unsuppressed and mentions the resolved invoker; absent/off keeps today's
+   * silent payload byte-identical.
+   */
+  notify?: { enabled: boolean; invokerId?: string } | undefined
 }
 
 export interface QuestionSelectComponent {
@@ -67,7 +74,13 @@ export interface QuestionRow {
 
 export interface QuestionViewPayload {
   content: string
-  flags: typeof DISCORD_SUPPRESS_NOTIFICATIONS_FLAG
+  /** 0 when the notification mode is on; the suppression flag otherwise. */
+  flags: number
+  /**
+   * Present only in notification mode: `parse:['users']` iff the invoker
+   * mention validated, `parse:[]` otherwise. Absent = today's payload.
+   */
+  allowed_mentions?: { parse: string[] }
   components: QuestionRow[]
 }
 
@@ -135,9 +148,16 @@ export function renderQuestionControls(input: QuestionViewInput): QuestionViewPa
   const header = batch.questions.length === 1
     ? boundedQuestionText(batch.questions[0]?.question ?? 'Questions')
     : `${String(batch.questions.length)} questions need answers`
+  const baseContent = `${header} (answers stay editable until you submit; custom text up to ${String(MAX_CUSTOM_LENGTH)} characters)`
+  const notificationsOn = input.notify?.enabled === true
+  // The ask pings the invoker before the deadline (ISSUE-4); every other
+  // question payload stays silent with the same components.
+  const mention = notificationsOn ? invokerMention(input.notify?.invokerId) : ''
+  const content = mention === '' ? baseContent : `${baseContent} ${mention}`
   return {
-    content: `${header} (answers stay editable until you submit; custom text up to ${String(MAX_CUSTOM_LENGTH)} characters)`,
-    flags: DISCORD_SUPPRESS_NOTIFICATIONS_FLAG,
+    content,
+    flags: notificationsOn ? 0 : DISCORD_SUPPRESS_NOTIFICATIONS_FLAG,
+    ...(notificationsOn ? { allowed_mentions: { parse: mention === '' ? [] : ['users'] } } : {}),
     components: rows,
   }
 }

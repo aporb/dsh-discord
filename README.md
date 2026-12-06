@@ -147,6 +147,97 @@ surface, the allowed servers, and the archive window; everything else is set in 
 | `questionTimeoutMs` | `1800000` | Question deadline, 30000–86400000; expiry cancels the owning turn |
 | `modelSelectOperatorOnly` | `false` | Restrict `/model select` to `hostOperatorUserIds` |
 | `permissionSelectOperatorOnly` | `true` | Restrict `/permission set` to `hostOperatorUserIds` |
+| `discordGuidance` | `true` | Add the Discord channel-guidance section to bound sessions' prompts (see below) |
+| `fileDelivery.enabled` | `false` | Upload files a turn `present()`s into the bound thread (see below) |
+| `terminalNotifications` | `true` | One unsuppressed message per terminal state, mentioning the invoker (see below) |
+
+### File delivery (`fileDelivery.enabled`, default off)
+
+When a turn calls the `present` tool, DSH appends a `deliverables/presented` record; with
+`fileDelivery.enabled: true` the adapter uploads those files into the session's Discord thread as
+attachment messages (at most four per message, 10 MiB per file, 20 MiB per turn, up to eight
+files). Delivery is live-only: a restart/catch-up replay of the record never re-uploads a file, an
+upload whose outcome is unknown is never resent, and a path that is missing, outside the session
+working directory, a symlink, or not a regular file is refused with one short line while the valid
+files of the same turn still deliver. Files are read from the host under the session root only —
+there is no extra-root allowlist in this version and no retroactive catch-up of earlier turns.
+
+It is off by default because it is the one place where workspace files leave the machine for
+Discord. Enable it in the profile patch and reload the host:
+
+```yaml
+# <profile>/cordis.patch.yml
+- id: dsh-discord
+  config:
+    fileDelivery:
+      enabled: true
+```
+
+Rollback is the same edit with `enabled: false` (or removing the block) plus a host reload; there
+is no migration and nothing is stored, so disabling it is byte-identical to not having it.
+
+### Discord channel guidance (`discordGuidance`, default on)
+
+While the adapter is enabled and a session is bound to a Discord thread, the plugin registers one
+global `systemPrompt.context` section (`discord:channel-guidance`, literal order 220) that tells the
+model it is answering in a mobile Discord thread: lead with the outcome, keep replies short and
+phone-readable, do not point the user at the web UI for approvals or questions, and never put
+secrets in a reply. The `present` sentence is appended only while `fileDelivery.enabled` is true.
+
+Membership is re-derived on every assembly from the live thread-binding table, so a retired or
+forgotten binding stops the directive on the next turn. Non-Discord sessions (including Web turns
+and subagent sessions) get an empty contribution, which the host filters out — their prompts are
+byte-identical to before. The directive is recorded in the DSH transcript as a durable
+`user/message` with `source.kind: 'runtime-context'`; the Discord thread does not show it.
+
+Turn it off in the profile patch and reload the host:
+
+```yaml
+# <profile>/cordis.patch.yml
+- id: dsh-discord
+  config:
+    discordGuidance: false
+```
+
+If the host does not provide the `systemPrompt` service at all, the plugin still boots and logs one
+`discord_guidance_service_absent` diagnostic instead of registering anything. An assembly that
+carries no `agent` is skipped the same way; the first one while the directive is enabled logs one
+`discord_guidance_agent_absent` record.
+
+### Terminal notifications (`terminalNotifications`, default on)
+
+With `terminalNotifications: true` (the default) the adapter posts exactly one unsuppressed
+message for each terminal state, so a locked phone still learns that something needs attention:
+
+- a turn **finished** — one line after the answer settles;
+- a turn **failed** — the existing failure line is upgraded to that one unsuppressed message (it is
+  never doubled);
+- an **approval** is pending — the ask message pings the invoker immediately, before the
+  `approvalTimeoutMs` deadline;
+- a **question** is pending — likewise, before `questionTimeoutMs`.
+
+The message mentions the Discord user who submitted the turn (the durable thread creator when the
+active turn is gone). When there is no Discord invoker — e.g. a Web-origin turn on a bound session —
+the line is still unsuppressed, with no mention. Only this message class relaxes mention parsing
+(`allowed_mentions: {parse: ['users']}`); streamed edits, the final answer, tool rows, titles, and
+every other payload stay silent with `parse: []`.
+
+Notifications are live-only: a restart/catch-up replay of the session journal never re-pings, and a
+duplicated terminal record is delivered once per turn. Approval/question expiry still auto-rejects
+silently if nobody answers — the ping gives the deadline a chance to be met, it does not remove it.
+
+Disable it in the profile patch and reload the host (off is byte-identical to the previous silent
+behavior):
+
+```yaml
+# <profile>/cordis.patch.yml
+- id: dsh-discord
+  config:
+    terminalNotifications: false
+```
+
+Rollback is the same edit with `true` (or removing the line) plus a host reload; there is no
+migration and nothing is stored.
 
 Discord IDs must be snowflakes (17–20 digits).
 
@@ -204,7 +295,7 @@ Discord IDs must be snowflakes (17–20 digits).
 ```sh
 pnpm typecheck     # tsc --noEmit
 pnpm lint          # eslint --max-warnings 0
-pnpm test          # vitest (98 files, 930 tests at 0.2.2)
+pnpm test          # vitest (101 files, 979 tests at 0.2.2)
 pnpm build         # lib/ plus the browser card bundle
 ```
 

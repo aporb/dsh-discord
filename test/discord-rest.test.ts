@@ -8,7 +8,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { createRestClient, createSharedRestClient, newNonce, type FetchLike, type FetchRequest } from '../src/discord/rest.js'
+import {
+  createRestClient,
+  createSharedRestClient,
+  encodeMultipartBody,
+  newNonce,
+  type FetchLike,
+  type FetchRequest,
+  type MultipartBody,
+} from '../src/discord/rest.js'
 
 type ScriptedResponse =
   | { status: number; body?: unknown; headers?: Record<string, string> }
@@ -293,5 +301,117 @@ describe('newNonce (16.38)', () => {
   it('is unique across practical draws', () => {
     const seen = new Set(Array.from({ length: 1_000 }, () => newNonce()))
     expect(seen.size).toBe(1_000)
+  })
+})
+
+describe('multipart uploads (ISSUE-2)', () => {
+  const MULTIPART_BODY: MultipartBody = {
+    payloadJson: {
+      content: '📎 1 file',
+      flags: 1 << 12,
+      allowed_mentions: { parse: [] },
+      attachments: [{ id: 0 }],
+    },
+    files: [{ filename: 'report.txt', contentType: 'text/plain', data: new TextEncoder().encode('file-bytes') }],
+  }
+
+  it('encodes a multipart message with payload_json and files[n] parts', () => {
+    const encoded = encodeMultipartBody(MULTIPART_BODY, 'TESTBOUNDARY')
+    expect(encoded.contentType).toBe('multipart/form-data; boundary=TESTBOUNDARY')
+    const text = new TextDecoder().decode(encoded.bytes)
+    expect(text.startsWith('--TESTBOUNDARY\r\n')).toBe(true)
+    // payload_json first, then files[n] with the sanitized filename + bytes.
+    expect(text).toContain('name="payload_json"')
+    expect(text).toContain('Content-Type: application/json')
+    expect(text.indexOf('name="payload_json"')).toBeLessThan(text.indexOf('name="files[0]"'))
+    expect(text).toContain('name="files[0]"; filename="report.txt"')
+    expect(text).toContain('Content-Type: text/plain')
+    expect(text).toContain('file-bytes')
+    expect(text.endsWith('--TESTBOUNDARY--\r\n')).toBe(true)
+    // The JSON part is real JSON, not a stringified string.
+    const payloadStart = text.indexOf('name="payload_json"')
+    const json = text.slice(text.indexOf('\r\n\r\n', payloadStart) + 4, text.indexOf('\r\n--TESTBOUNDARY', payloadStart))
+    expect(JSON.parse(json)).toMatchObject({ flags: 1 << 12, attachments: [{ id: 0 }] })
+  })
+
+  it('escapes multipart filenames so a declared name cannot forge headers', () => {
+    const encoded = encodeMultipartBody({
+      payloadJson: {},
+      files: [{
+        filename: '../dir/ev"il\r\nX-Injected: 1.txt',
+        contentType: 'text/plain',
+        data: new Uint8Array(0),
+      }],
+    }, 'B')
+    const text = new TextDecoder().decode(encoded.bytes)
+    expect(text).toContain('filename="ev\'ilX-Injected: 1.txt"')
+    expect(text).not.toContain('X-Injected: 1\r\n')
+    expect(text).not.toContain('../dir/')
+  })
+
+  it('sends a multipart POST through the fetch adapter with the boundary header', async () => {
+    const h = createHarness()
+    h.script({ status: 200, body: { id: 'm1' } })
+    const result = await h.client.requestMultipart('/channels/42/messages', MULTIPART_BODY)
+    expect(result).toEqual({ outcome: 'completed', status: 200, body: { id: 'm1' } })
+    expect(h.calls).toHaveLength(1)
+    const call = h.calls[0]
+    expect(call?.method).toBe('POST')
+    expect(call?.path).toBe('/channels/42/messages')
+    expect(call?.headers['authorization']).toBe('Bot rest-token')
+    const contentType = call?.headers['content-type'] ?? ''
+    expect(contentType).toMatch(/^multipart\/form-data; boundary=/)
+    expect(call?.body).toBeInstanceOf(Uint8Array)
+    const text = new TextDecoder().decode(call?.body as Uint8Array)
+    expect(text).toContain('name="payload_json"')
+    expect(text).toContain('name="files[0]"; filename="report.txt"')
+    expect(text).toContain('file-bytes')
+  })
+
+  it('maps a multipart POST 5xx/network failure to unknown without retry', async () => {
+    const serverError = createHarness()
+    serverError.script({ status: 502, body: { code: 0, message: 'bad gateway' } }, { status: 200, body: { id: 'm1' } })
+    const pending = serverError.client.requestMultipart('/channels/42/messages', MULTIPART_BODY)
+    const result = await vi.runAllTimersAsync().then(() => pending)
+    // A 5xx may mean Discord applied the upload; a blind retry could upload
+    // the same files twice, so the single failure surfaces as unknown.
+    expect(result).toEqual({ outcome: 'unknown', reason: 'network-unreachable' })
+    expect(serverError.calls).toHaveLength(1)
+
+    const network = createHarness()
+    network.script('network-error', { status: 200, body: { id: 'm1' } })
+    const networkPending = network.client.requestMultipart('/channels/42/messages', MULTIPART_BODY)
+    const networkResult = await vi.runAllTimersAsync().then(() => networkPending)
+    expect(networkResult).toEqual({ outcome: 'unknown', reason: 'network-unreachable' })
+    expect(network.calls).toHaveLength(1)
+  })
+
+  it('serializes multipart uploads in the channel bucket with other writes', async () => {
+    vi.useRealTimers()
+    try {
+      const calls: FetchRequest[] = []
+      const gates: Array<{ resolve: (response: Response) => void }> = []
+      const fetchLike: FetchLike = (request) => {
+        calls.push(request)
+        return new Promise<Response>((resolve) => { gates.push({ resolve }) })
+      }
+      const client = createSharedRestClient({ token: 'rest-token' }, { maxRetries: 0 }, fetchLike)
+
+      const upload = client.requestMultipart('/channels/42/messages', MULTIPART_BODY)
+      const edit = client.request('PATCH', '/channels/42/messages/9', { content: 'x' })
+      await Promise.resolve()
+      // Same major parameter (channels/42): the edit waits behind the upload.
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.headers['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+
+      gates[0]?.resolve(new Response(JSON.stringify({ id: 'm1' }), { status: 200 }))
+      expect(await upload).toMatchObject({ outcome: 'completed' })
+      await new Promise(resolve => { setTimeout(resolve, 0) })
+      expect(calls).toHaveLength(2)
+      gates[1]?.resolve(new Response(JSON.stringify({}), { status: 200 }))
+      expect(await edit).toMatchObject({ outcome: 'completed' })
+    } finally {
+      vi.useFakeTimers()
+    }
   })
 })

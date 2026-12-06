@@ -20,6 +20,7 @@ import { DISCORD_MESSAGE_LIMIT, splitMessage } from './splitter.js'
 import { toolCategoryIcon } from './icons.js'
 import { shellCommandTitle } from './tool-view.js'
 import { discordChannelNameKey, safeTitle } from '../policy/disclosure.js'
+import type { TerminalNotification } from '../features/terminal-notify.js'
 import type { DiscordVerbosity } from '../settings.js'
 
 /** The mux frames the live path consumes (narrow, defensive shape). */
@@ -65,6 +66,17 @@ export interface LiveDeliveryPort {
     | { outcome: 'completed' }
     | { outcome: 'failed' }
   >
+  /**
+   * The ONE unsuppressed message class (ISSUE-4): terminal notifications
+   * carry their own flags/mention posture. Stream sends/edits stay silent;
+   * `unknown` is never retried (dedupe is by turn id, not resend).
+   */
+  notify?: (request: {
+    channelId: string
+    content: string
+    flags: number
+    allowedMentions: { parse: string[] }
+  }) => Promise<{ outcome: 'completed' } | { outcome: 'unknown' } | { outcome: 'failed' }>
 }
 
 export interface LiveRenderDeps {
@@ -77,6 +89,18 @@ export interface LiveRenderDeps {
   typingIntervalMs: number
   /** Coalescing budget for tool-activity edits (default 1s). */
   activityCoalesceMs?: number
+  /**
+   * Fire-and-forget file delivery for one `deliverables/presented` record.
+   * Carrier filtering (snapshot replay) and dedupe live in the delivery
+   * module (and the snapshot gate here is the cheap first layer).
+   */
+  deliverPresented?: (input: {
+    sessionId: string
+    threadId: string
+    data: Record<string, unknown>
+    seq?: number
+    carrier?: 'snapshot' | 'live'
+  }) => void
   verbosity?: DiscordVerbosity
   log?: (event: string, detail?: unknown) => void
   /** Queue snapshot cache (the /queue surface's data source). */
@@ -113,12 +137,25 @@ export interface LiveRenderDeps {
   permissionLineCopy?: () => { line: (presetLabel: string) => string }
   /** One system line for a turn that ended in an error (visible failure). */
   turnErrorCopy?: () => (reason: string) => string
+  /**
+   * Plans the one unsuppressed terminal message (ISSUE-4); undefined when
+   * `terminalNotifications` is off (callers keep today's silent bytes).
+   */
+  terminalNotify?: (input: {
+    kind: 'turn-completed' | 'turn-failed'
+    sessionId: string
+    threadId: string
+    turnId?: string
+    reason?: string
+  }) => TerminalNotification | undefined
   /** Turn ownership release on turn/end; `info` carries the consumed watermark. */
   onTurnEnded?: (sessionId: string, info?: { threadId: string; renderedSeq: number }) => void
 }
 
 /** Coalescing budget for activity-message edits under parallel tools. */
 const DEFAULT_ACTIVITY_COALESCE_MS = 1_000
+/** Bounded per-thread terminal-notification guard (turn ids, FIFO eviction). */
+const NOTIFIED_TURN_CAPACITY = 256
 /** Row budget: a presentation title is truncated before it reaches Discord. */
 const ACTIVITY_TITLE_MAX = 80
 /**
@@ -209,6 +246,12 @@ interface ThreadRuntime {
    * or re-connected thread already shows them as the user's own (D6).
    */
   caughtUp: boolean
+  /**
+   * Turn ids whose terminal notification already fired on this thread. A
+   * duplicate `turn/end` (double dispatch, reconnect redelivery) must not ping
+   * twice; bounded FIFO so a long-lived thread cannot grow it forever.
+   */
+  notifiedTurnEnds: Set<string>
 }
 
 const ANSWER_MARKER = (interrupted: boolean, marker: string): string => interrupted ? `\n\n${marker}` : ''
@@ -316,9 +359,41 @@ export function startLiveRender(deps: LiveRenderDeps): {
       lastTitle: undefined,
       lastSeq: 0,
       caughtUp: false,
+      notifiedTurnEnds: new Set<string>(),
     }
     runtimes.set(threadId, runtime)
     return runtime
+  }
+
+  /** Record a turn id for the one-notification guard; false when seen already. */
+  function rememberNotifiedTurn(runtime: ThreadRuntime, turnId: string): boolean {
+    if (runtime.notifiedTurnEnds.has(turnId)) return false
+    runtime.notifiedTurnEnds.add(turnId)
+    if (runtime.notifiedTurnEnds.size > NOTIFIED_TURN_CAPACITY) {
+      for (const oldest of runtime.notifiedTurnEnds) {
+        runtime.notifiedTurnEnds.delete(oldest)
+        break
+      }
+    }
+    return true
+  }
+
+  /** Fire-and-forget terminal ping: outcomes are logged, never retried. */
+  function notifyTerminal(threadId: string, notification: TerminalNotification): void {
+    const notify = deps.delivery.notify
+    if (notify === undefined) return
+    void notify({
+      channelId: threadId,
+      content: notification.content,
+      flags: notification.flags,
+      allowedMentions: notification.allowed_mentions,
+    }).then((outcome) => {
+      if (outcome.outcome !== 'completed') {
+        deps.log?.('discord_terminal_notify_failed', { threadId, outcome: outcome.outcome })
+      }
+    }).catch((cause: unknown) => {
+      deps.log?.('discord_terminal_notify_threw', { threadId, cause: String(cause) })
+    })
   }
 
   /**
@@ -745,17 +820,39 @@ export function startLiveRender(deps: LiveRenderDeps): {
         return
       }
       case 'turn/end': {
-        // A turn that ended in an error leaves no assistant message: without
-        // a visible line the thread simply stops, which reads as "the bot is
-        // broken" (0.2.2-rc.1 reports model/provider failures exactly here).
-        {
-          const reason = data['reason'] as { kind?: unknown; error?: { message?: unknown } } | undefined
+        // Terminal-notification gate (ISSUE-4): one message per terminal
+        // state, LIVE carrier only (a snapshot replay of history must never
+        // ping), and once per turn id (a duplicate terminal record — or a
+        // reconnect redelivering it — must not ping twice).
+        const mayNotify = event.carrier === 'live'
+          && (turnId === undefined || rememberNotifiedTurn(runtime, turnId))
+        const reason = data['reason'] as { kind?: unknown; error?: { message?: unknown } } | undefined
+        const errorDetail = reason?.kind === 'error'
+          ? (typeof reason.error?.message === 'string' && reason.error.message !== ''
+              ? reason.error.message
+              : 'unknown error')
+          : undefined
+        const failureNotification = errorDetail !== undefined && mayNotify
+          ? deps.terminalNotify?.({
+              kind: 'turn-failed',
+              sessionId,
+              threadId,
+              ...(turnId === undefined ? {} : { turnId }),
+              reason: errorDetail,
+            })
+          : undefined
+        if (failureNotification !== undefined && deps.delivery.notify !== undefined) {
+          // The existing silent failure line is UPGRADED to the one
+          // unsuppressed failure message — never accompanied by a second one.
+          notifyTerminal(threadId, failureNotification)
+        } else {
+          // Today's behavior (setting off, or no notify port wired): a turn
+          // that ended in an error leaves no assistant message; without a
+          // visible line the thread simply stops, which reads as "the bot is
+          // broken" (0.2.2-rc.1 reports model/provider failures exactly here).
           const copyFn = deps.turnErrorCopy?.()
           if (reason?.kind === 'error' && copyFn !== undefined) {
-            const detail = typeof reason.error?.message === 'string' && reason.error.message !== ''
-              ? reason.error.message
-              : 'unknown error'
-            const payload = buildOutboundMessage({ kind: 'tool', content: copyFn(detail.slice(0, 300)) })
+            const payload = buildOutboundMessage({ kind: 'tool', content: copyFn((errorDetail ?? 'unknown error').slice(0, 300)) })
             void deps.delivery.send({ channelId: threadId, content: payload.content }).catch((cause: unknown) => {
               deps.log?.('discord_live_turn_error_line_threw', { threadId, cause: String(cause) })
             })
@@ -795,10 +892,39 @@ export function startLiveRender(deps: LiveRenderDeps): {
             deps.log?.('discord_live_activity_delete_threw', { threadId, cause: String(cause) })
           })
         })
+        // One completion ping for a finished (non-error) turn: the answer
+        // itself already went out through the silent send/edit path; this is
+        // the single message allowed to reach a locked phone (ISSUE-4).
+        if (mayNotify && errorDetail === undefined) {
+          const completion = deps.terminalNotify?.({
+            kind: 'turn-completed',
+            sessionId,
+            threadId,
+            ...(turnId === undefined ? {} : { turnId }),
+          })
+          if (completion !== undefined && deps.delivery.notify !== undefined) {
+            notifyTerminal(threadId, completion)
+          }
+        }
         // Watermark persist rides the same boundary (replay-fence D5): the
         // consumed high-water seq at turn end becomes the durable floor the
         // next process's catch-up seeds from.
         deps.onTurnEnded?.(sessionId, { threadId, renderedSeq: runtime.lastSeq })
+        return
+      }
+      case 'deliverables/presented': {
+        // present() output: the files are on the host, so delivery resolves
+        // and uploads them detached from the frame loop. A snapshot carrier
+        // is history replay — forwarding it would re-upload on every
+        // reconnect; the delivery module gates on `carrier === 'live'` too.
+        if (event.carrier === 'snapshot') return
+        deps.deliverPresented?.({
+          sessionId,
+          threadId,
+          data,
+          ...(event.seq === undefined ? {} : { seq: event.seq }),
+          ...(event.carrier === undefined ? {} : { carrier: event.carrier }),
+        })
         return
       }
       default:

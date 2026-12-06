@@ -11,6 +11,7 @@ import {
   OUTBOUND_MESSAGE_FLAGS,
   buildOutboundMessage,
 } from '../src/stream/outbound.js'
+import { DISCORD_SUPPRESS_NOTIFICATIONS_FLAG } from '../src/policy/disclosure.js'
 import { suppressMentionSyntax } from '../src/policy/suppress.js'
 
 describe('outbound message builder', () => {
@@ -19,6 +20,17 @@ describe('outbound message builder', () => {
     expect(payload.flags).toBe(OUTBOUND_MESSAGE_FLAGS)
     expect(OUTBOUND_MESSAGE_FLAGS & (1 << 12)).toBe(1 << 12)
     expect(payload.allowed_mentions).toEqual({ parse: [] })
+  })
+
+  it('keeps every non-terminal outbound payload silent with parse:[]', () => {
+    // ISSUE-4 relaxes mention parsing for ONE message class only; every
+    // payload this builder produces stays suppressed and parse-free.
+    for (const kind of ['assistant', 'tool', 'title', 'error', 'user'] as const) {
+      const payload = buildOutboundMessage({ kind, content: 'hello <@111111111111111111>' })
+      expect(payload.flags).toBe(DISCORD_SUPPRESS_NOTIFICATIONS_FLAG)
+      expect(payload.allowed_mentions.parse).toHaveLength(0)
+      expect(payload.content).not.toContain('<@111111111111111111>')
+    }
   })
 
   it('neutralizes mention syntax in every content kind', () => {
