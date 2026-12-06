@@ -67,9 +67,61 @@ describe('Discord settings', () => {
   // field and the copy table is not selectable.
   // (Was: "follows the DSH language by default and admits only auto/zh/en".)
 
+  it('defaults fileDelivery.enabled to false and normalizes a partial patch', () => {
+    // ISSUE-2 ships default-off: no present() file ever leaves the machine
+    // until a profile patch + reload opts in.
+    expect(DEFAULT_DISCORD_SETTINGS.fileDelivery).toEqual({ enabled: false })
+    expect(resolveSchema({}).fileDelivery).toEqual({ enabled: false })
+    expect(resolveSchema({ fileDelivery: { enabled: true } }).fileDelivery).toEqual({ enabled: true })
+    expect(normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      fileDelivery: { enabled: true },
+    }).fileDelivery).toEqual({ enabled: true })
+    // A legacy/partial patch without the nested field normalizes to off.
+    const legacy = normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      fileDelivery: undefined as unknown as DiscordSettings['fileDelivery'],
+    })
+    expect(legacy.fileDelivery).toEqual({ enabled: false })
+  })
+
+  it('defaults terminalNotifications to true and normalizes an explicit false', () => {
+    // ISSUE-4 ships default-on: the user's #1 ask is one ping per terminal
+    // state, with the setting as the only off switch this run.
+    expect(DEFAULT_DISCORD_SETTINGS.terminalNotifications).toBe(true)
+    expect(resolveSchema({}).terminalNotifications).toBe(true)
+    expect(resolveSchema({ terminalNotifications: false }).terminalNotifications).toBe(false)
+    expect(normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      terminalNotifications: false,
+    }).terminalNotifications).toBe(false)
+    // A partial/legacy patch without the field normalizes to the default on.
+    expect(normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      terminalNotifications: undefined as unknown as boolean,
+    }).terminalNotifications).toBe(true)
+    expect(normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      terminalNotifications: 'yes' as unknown as boolean,
+    }).terminalNotifications).toBe(true)
+  })
+
   it('defaults the permission switch to Host operators and admits the loosened flip', () => {
     const resolve = resolveSchema
     expect(resolve({}).permissionSelectOperatorOnly).toBe(true)
     expect(resolve({ permissionSelectOperatorOnly: false }).permissionSelectOperatorOnly).toBe(false)
+  })
+
+  it('defaults discordGuidance to true and normalizes an explicit false', () => {
+    // ISSUE-3: the Discord channel directive is on by default; only an
+    // explicit false (profile patch + reload) turns it off.
+    expect(DEFAULT_DISCORD_SETTINGS.discordGuidance).toBe(true)
+    expect(resolveSchema({}).discordGuidance).toBe(true)
+    expect(resolveSchema({ discordGuidance: false }).discordGuidance).toBe(false)
+    expect(normalizeDiscordSettings({
+      ...DEFAULT_DISCORD_SETTINGS,
+      discordGuidance: false,
+    }).discordGuidance).toBe(false)
+    expect(normalizeDiscordSettings(DEFAULT_DISCORD_SETTINGS).discordGuidance).toBe(true)
   })
 })

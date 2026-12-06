@@ -10,6 +10,9 @@ import { describe, expect, it } from 'vitest'
 
 import { createComponentRegistry, type ComponentRegistry } from '../src/discord/components.js'
 import { renderApprovalControls } from '../src/features/approval-view.js'
+import { DISCORD_SUPPRESS_NOTIFICATIONS_FLAG } from '../src/policy/disclosure.js'
+
+const INVOKER = '111111111111111111'
 
 const SECRET_SESSION = 'sess-MARKER-session'
 const SECRET_RPC = 'rpc-MARKER-rpc'
@@ -108,5 +111,36 @@ describe('approval controls rendering', () => {
       })
       expect(registry.resolve(button.custom_id, 1_000)).toEqual({ found: false })
     }
+  })
+})
+
+describe('approval controls notification mode (ISSUE-4)', () => {
+  it('unsuppresses the ask and mentions the invoker when notifications are enabled', () => {
+    const { registry } = setup()
+    const view = render(registry, { notify: { enabled: true, invokerId: INVOKER } })
+    expect(view.flags).toBe(0)
+    expect(view.allowed_mentions).toEqual({ parse: ['users'] })
+    expect(view.content.endsWith(`<@${INVOKER}>`)).toBe(true)
+    expect(view.content.match(/<@/gu)).toHaveLength(1)
+    // The controls are unchanged: only the message class posture changes.
+    expect(view.components[0]?.components).toHaveLength(2)
+    expect(view.content).toContain('Shell')
+
+    // An unknown invoker stays unsuppressed with an empty parse.
+    const { registry: registry2 } = setup()
+    const anonymous = render(registry2, { notify: { enabled: true } })
+    expect(anonymous.flags).toBe(0)
+    expect(anonymous.allowed_mentions).toEqual({ parse: [] })
+    expect(anonymous.content).not.toContain('<@')
+  })
+
+  it('keeps the ask payload byte-identical when notifications are off', () => {
+    const { registry: baselineRegistry } = setup()
+    const baseline = render(baselineRegistry)
+    const { registry: disabledRegistry } = setup()
+    const disabled = render(disabledRegistry, { notify: { enabled: false, invokerId: INVOKER } })
+    expect(disabled).toEqual(baseline)
+    expect(disabled.flags).toBe(DISCORD_SUPPRESS_NOTIFICATIONS_FLAG)
+    expect('allowed_mentions' in disabled).toBe(false)
   })
 })

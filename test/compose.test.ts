@@ -13,6 +13,7 @@ import type { GatewaySocket } from '../src/gateway/gateway.js'
 import { createAdapterStatusTracker } from '../src/features/adapter-status.js'
 import { createApprovalStore } from '../src/features/approval-store.js'
 import { createQuestionStore } from '../src/features/question-store.js'
+import { createTrailingSingleFlight } from '../src/features/single-flight.js'
 
 function makeSocket(url = 'wss://gateway.discord.gg/?v=10&encoding=json') {
   const sent: Array<{ op: number; d: unknown }> = []
@@ -36,6 +37,7 @@ function setup(
   hooks: {
     unboundNotice?: CompositionDeps['unboundNotice']
     attachmentNotice?: CompositionDeps['attachmentNotice']
+    onReady?: (dispatch: 'READY' | 'RESUMED') => void | Promise<void>
   } = {},
 ) {
   const socket = makeSocket()
@@ -81,6 +83,7 @@ function setup(
     questions: createQuestionStore(),
     status,
     ...(hooks.unboundNotice === undefined ? {} : { unboundNotice: hooks.unboundNotice }),
+    ...(hooks.onReady === undefined ? {} : { onReady: hooks.onReady }),
     attachmentNotice,
   }
   const runtime = startDiscordAdapter(deps)
@@ -114,6 +117,14 @@ function baseDeps(status: ReturnType<typeof createAdapterStatusTracker>): Compos
     questions: createQuestionStore(),
     status,
   }
+}
+
+/** Complete the Gateway opening handshake (open → HELLO → identify). */
+function openGateway(socket: GatewaySocket | undefined): GatewaySocket {
+  if (socket === undefined) throw new Error('gateway socket missing')
+  socket.onopen?.()
+  socket.onmessage?.(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+  return socket
 }
 
 function dispatchMessage(overrides: Record<string, unknown> = {}) {
@@ -477,5 +488,113 @@ describe('composed adapter runtime', () => {
     const socket = gatewaySocketRef.current
     if (socket === undefined) throw new Error('gateway socket missing')
     socket.close()
+  })
+
+  it('marks the gateway connected on RESUMED and calls onReady with the resume dispatch', async () => {
+    const onReady = vi.fn((_dispatch: 'READY' | 'RESUMED') => Promise.resolve())
+    const { status, gatewaySocketRef } = setup('token-abc', undefined, { onReady })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+
+    // Fresh identify: READY is connection truth and runs the startup sweep.
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 'session-1' } }))
+    await vi.waitFor(() => { expect(onReady).toHaveBeenCalledWith('READY') })
+    expect(status.project().connection).toBe('connected')
+    expect(onReady.mock.calls.filter(([dispatch]) => dispatch === 'RESUMED')).toHaveLength(0)
+
+    // A blip scheduled a reconnect: the backoff path has already published the
+    // connecting observation. The resume handshake then proves the link again.
+    status.setGateway('connecting')
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'RESUMED', s: 2, d: {} }))
+
+    await vi.waitFor(() => { expect(onReady).toHaveBeenCalledWith('RESUMED') })
+    expect(onReady.mock.calls.filter(([dispatch]) => dispatch === 'RESUMED')).toHaveLength(1)
+    expect(status.project().connection).toBe('connected')
+  })
+
+  it('queues exactly one reconcile rerun when a resume dispatch lands mid-sweep (trailing single flight)', async () => {
+    let runs = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    let releaseSweep!: () => void
+    const sweepGate = new Promise<void>((resolve) => { releaseSweep = resolve })
+    const onReady = createTrailingSingleFlight(async () => {
+      runs += 1
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await sweepGate
+      inFlight -= 1
+    })
+    const { gatewaySocketRef } = setup('token-abc', undefined, { onReady })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'RESUMED', s: 2, d: {} }))
+    await vi.waitFor(() => { expect(runs).toBe(1) })
+    expect(inFlight).toBe(1)
+
+    // Two triggers land while the pass is parked: exactly one rerun queues,
+    // and the duplicate coalesces into it (RT-10 — a drop-guard ate this).
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'RESUMED', s: 3, d: {} }))
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'RESUMED', s: 4, d: {} }))
+
+    releaseSweep()
+    await vi.waitFor(() => { expect(runs).toBe(2) })
+    await vi.waitFor(() => { expect(inFlight).toBe(0) })
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    expect(runs).toBe(2)
+    expect(maxInFlight).toBe(1)
+  })
+
+  it('does not overlap reconciliation sweeps when READY and RESUMED arrive back to back', async () => {
+    let runs = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    let releaseSweep!: () => void
+    const sweepGate = new Promise<void>((resolve) => { releaseSweep = resolve })
+    const onReady = createTrailingSingleFlight(async () => {
+      runs += 1
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await sweepGate
+      inFlight -= 1
+    })
+    const { gatewaySocketRef } = setup('token-abc', undefined, { onReady })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+
+    // READY starts the startup sweep; the resume for the same connection
+    // arrives before the pass completes. The second handshake must never run
+    // a second sweep beside the first one.
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 'session-1' } }))
+    await vi.waitFor(() => { expect(runs).toBe(1) })
+    expect(inFlight).toBe(1)
+    socket.onmessage?.(JSON.stringify({ op: 0, t: 'RESUMED', s: 2, d: {} }))
+
+    releaseSweep()
+    await vi.waitFor(() => { expect(runs).toBe(2) })
+    await vi.waitFor(() => { expect(inFlight).toBe(0) })
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    expect(maxInFlight).toBe(1)
+  })
+
+  it('keeps terminal-close status on 4004 and never calls onReady afterwards', async () => {
+    const onReady = vi.fn((_dispatch: 'READY' | 'RESUMED') => Promise.resolve())
+    const { status, gatewaySocketRef } = setup('token-abc', undefined, { onReady })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+
+    // Auth failure is terminal: the status projection must keep naming the
+    // invalid token, and no handshake sweep may follow the close.
+    socket.onclose?.(4004)
+
+    await vi.waitFor(() => {
+      expect(status.project()).toEqual({
+        token: 'configured',
+        connection: 'invalid-token',
+        hint: 'token-rejected',
+      })
+    })
+    expect(onReady).not.toHaveBeenCalled()
   })
 })

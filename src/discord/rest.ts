@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
 
 export type RestMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
 
@@ -22,7 +23,8 @@ export interface FetchRequest {
   readonly url: string
   readonly path: string
   readonly headers: Record<string, string>
-  readonly body?: string
+  /** JSON text or already-encoded multipart bytes. */
+  readonly body?: string | Uint8Array
   readonly signal?: AbortSignal
 }
 
@@ -71,6 +73,74 @@ const DEFAULT_MAX_DELAY_MS = 30_000
 /** Discord's interaction ack deadline is 3s; leave margin for the call itself. */
 const DEFAULT_INTERACTION_ACK_BUDGET_MS = 2_500
 
+/** One file part of a multipart upload (Discord's `files[n]` form part). */
+export interface MultipartFilePart {
+  readonly filename: string
+  readonly contentType: string
+  readonly data: Uint8Array
+}
+
+/** The wire shape of one message create with attachments. */
+export interface MultipartBody {
+  /** Discord's `payload_json` form field (content, flags, attachments...). */
+  readonly payloadJson: unknown
+  readonly files: ReadonlyArray<MultipartFilePart>
+}
+
+export interface EncodedMultipart {
+  readonly bytes: Uint8Array
+  /** `multipart/form-data; boundary=<boundary>` for the request header. */
+  readonly contentType: string
+}
+
+/**
+ * Escape a filename for a `Content-Disposition` header: basename only,
+ * quotes neutralized, CR/LF stripped (header injection), length bounded.
+ */
+function escapeMultipartFilename(filename: string): string {
+  return basename(filename)
+    .replaceAll('"', "'")
+    .replaceAll('\r', '')
+    .replaceAll('\n', '')
+    .replaceAll('\u0000', '')
+    .slice(0, 100)
+}
+
+/**
+ * Deterministic multipart/form-data encoder for one message create. The
+ * boundary is random by default; tests pass one to pin the wire bytes.
+ * Discord wants `payload_json` first and the attachments as `files[n]`, in
+ * the same order as the payload's `attachments` ids.
+ */
+export function encodeMultipartBody(body: MultipartBody, boundary: string = randomUUID()): EncodedMultipart {
+  const encoder = new TextEncoder()
+  const chunks: Uint8Array[] = []
+  const pushText = (text: string): void => { chunks.push(encoder.encode(text)) }
+
+  pushText(`--${boundary}\r\n`)
+  pushText('Content-Disposition: form-data; name="payload_json"\r\n')
+  pushText('Content-Type: application/json\r\n\r\n')
+  pushText(JSON.stringify(body.payloadJson))
+  pushText('\r\n')
+  body.files.forEach((file, index) => {
+    pushText(`--${boundary}\r\n`)
+    pushText(`Content-Disposition: form-data; name="files[${String(index)}]"; filename="${escapeMultipartFilename(file.filename)}"\r\n`)
+    pushText(`Content-Type: ${file.contentType}\r\n\r\n`)
+    chunks.push(file.data)
+    pushText('\r\n')
+  })
+  pushText(`--${boundary}--\r\n`)
+
+  const total = chunks.reduce((size, chunk) => size + chunk.byteLength, 0)
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { bytes, contentType: `multipart/form-data; boundary=${boundary}` }
+}
+
 const sleep = (ms: number): Promise<void> => {
   return new Promise(resolve => { setTimeout(resolve, ms) })
 }
@@ -111,12 +181,19 @@ function readError(body: unknown): DiscordError {
   return { code: 'unknown-discord-error', message: 'unparseable error body' }
 }
 
+/** A prepared request body: JSON text or encoded multipart bytes. */
+interface PreparedBody {
+  readonly headers: Record<string, string>
+  readonly body?: string | Uint8Array
+}
+
 export function createRestClient(
   config: RestClientConfig,
   options: RestClientOptions = {},
   fetchLike?: FetchLike,
 ): {
   request<T>(method: RestMethod, path: string, body?: unknown, init?: { signal?: AbortSignal }): Promise<RestResult<T>>
+  requestMultipart<T>(path: string, body: MultipartBody, init?: { signal?: AbortSignal }): Promise<RestResult<T>>
 } {
   const apiBase = config.apiBase ?? DEFAULT_API_BASE
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES
@@ -125,7 +202,9 @@ export function createRestClient(
   const interactionAckBudgetMs = options.interactionAckBudgetMs ?? DEFAULT_INTERACTION_ACK_BUDGET_MS
   const doFetch: FetchLike = fetchLike ?? (async (request) => {
     const init: RequestInit = { method: request.method, headers: request.headers }
-    if (request.body !== undefined) init.body = request.body
+    // RequestInit.body accepts a BufferSource; wrap the multipart view (its
+    // ArrayBufferLike parameterization is wider than DOM's BodyInit).
+    if (request.body !== undefined) init.body = typeof request.body === 'string' ? request.body : Buffer.from(request.body)
     if (request.signal !== undefined) init.signal = request.signal
     return fetch(request.url, init)
   })
@@ -166,10 +245,15 @@ export function createRestClient(
     }
   }
 
-  async function request<T>(
+  /**
+   * The one retry loop every request kind shares: auth headers, 429/5xx/
+   * network mapping, the interaction ack budget, and the POST-unknown rule
+   * are identical for JSON and multipart bodies.
+   */
+  async function perform<T>(
     method: RestMethod,
     path: string,
-    body?: unknown,
+    prepared: PreparedBody,
     init?: { signal?: AbortSignal },
   ): Promise<RestResult<T>> {
     // Interaction callbacks are deadline-bound: fold the ack budget into
@@ -189,11 +273,8 @@ export function createRestClient(
         method,
         url: `${apiBase}${path}`,
         path,
-        headers: {
-          'authorization': `Bot ${config.token}`,
-          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: prepared.headers,
+        ...(prepared.body === undefined ? {} : { body: prepared.body }),
         ...(signal === undefined ? {} : { signal }),
       }
       const outcome = await attempt<T>(fetchRequest)
@@ -227,7 +308,43 @@ export function createRestClient(
     return { outcome: 'unknown', reason: 'network-unreachable' }
   }
 
-  return { request }
+  async function request<T>(
+    method: RestMethod,
+    path: string,
+    body?: unknown,
+    init?: { signal?: AbortSignal },
+  ): Promise<RestResult<T>> {
+    return perform<T>(method, path, {
+      headers: {
+        'authorization': `Bot ${config.token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }, init)
+  }
+
+  /**
+   * Multipart message create (present()-file delivery, ISSUE-2). The body is
+   * encoded here and rides the same `perform` loop as JSON: POST stays
+   * at-most-once (5xx/network -> unknown, no resend), 429 retries are
+   * bounded, and the route bucket is applied by the shared client.
+   */
+  async function requestMultipart<T>(
+    path: string,
+    body: MultipartBody,
+    init?: { signal?: AbortSignal },
+  ): Promise<RestResult<T>> {
+    const encoded = encodeMultipartBody(body)
+    return perform<T>('POST', path, {
+      headers: {
+        'authorization': `Bot ${config.token}`,
+        'content-type': encoded.contentType,
+      },
+      body: encoded.bytes,
+    }, init)
+  }
+
+  return { request, requestMultipart }
 }
 
 /**
@@ -253,6 +370,7 @@ export function routeBucketOf(path: string): string {
 
 export interface SharedRestClient {
   request<T>(method: RestMethod, path: string, body?: unknown, init?: { signal?: AbortSignal }): Promise<RestResult<T>>
+  requestMultipart<T>(path: string, body: MultipartBody, init?: { signal?: AbortSignal }): Promise<RestResult<T>>
 }
 
 /**
@@ -270,15 +388,26 @@ export function createSharedRestClient(
   const client = createRestClient(config, options, fetchLike)
   const chains = new Map<string, Promise<unknown>>()
 
+  /** Queue one request behind its route bucket; the chain never rejects. */
+  function enqueue<T>(bucket: string, run: () => Promise<T>): Promise<T> {
+    const tail = chains.get(bucket) ?? Promise.resolve()
+    const queued = tail.then(run)
+    // A failed request must not wedge or discard the requests behind it.
+    chains.set(bucket, queued.then(() => undefined, () => undefined))
+    return queued
+  }
+
   return {
     request<T>(method: RestMethod, path: string, body?: unknown, init?: { signal?: AbortSignal }) {
-      const bucket = routeBucketOf(path)
-      const tail = chains.get(bucket) ?? Promise.resolve()
-      const run = tail.then(() => client.request<T>(method, path, body, init))
-      // The bucket chain never rejects: a failed request must not wedge or
-      // discard the requests queued behind it.
-      chains.set(bucket, run.then(() => undefined, () => undefined))
-      return run
+      return enqueue(routeBucketOf(path), () => client.request<T>(method, path, body, init))
+    },
+    /**
+     * Multipart uploads count against the same `channels/:id` bucket as the
+     * renderer's sends/edits: a present() attachment message can never race
+     * an answer edit into the channel's rate budget (RT-18).
+     */
+    requestMultipart<T>(path: string, body: MultipartBody, init?: { signal?: AbortSignal }) {
+      return enqueue(routeBucketOf(path), () => client.requestMultipart<T>(path, body, init))
     },
   }
 }

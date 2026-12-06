@@ -51,6 +51,7 @@ describe('ask wiring: ownership', () => {
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: () => {},
       activeTurnRequestId: () => 'discord:m-1',
       turnActor: requestId => (requestId === "discord:m-1" ? USER : undefined),
@@ -82,6 +83,7 @@ describe('ask wiring: ownership', () => {
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: () => {},
       activeTurnRequestId: () => undefined,
       turnActor: () => undefined,
@@ -111,6 +113,7 @@ describe('ask wiring: question batch and render failure', () => {
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: () => {},
       activeTurnRequestId: () => 'discord:m-1',
       turnActor: () => USER,
@@ -151,6 +154,7 @@ describe('ask wiring: question batch and render failure', () => {
       },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: () => {},
       activeTurnRequestId: () => undefined,
       turnActor: () => undefined,
@@ -188,6 +192,7 @@ describe('ask wiring: question batch and render failure', () => {
       },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: (event, detail) => { logs.push({ event, detail }) },
       activeTurnRequestId: () => 'discord:m-1',
       turnActor: () => USER,
@@ -225,6 +230,7 @@ describe('ask wiring: question batch and render failure', () => {
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: (event, detail) => { logs.push({ event, detail }) },
       activeTurnRequestId: () => undefined,
       turnActor: () => undefined,
@@ -257,6 +263,7 @@ describe('ask wiring: control retirement greys the original message (16.41)', ()
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: () => {},
       activeTurnRequestId: () => undefined,
       turnActor: () => undefined,
@@ -301,6 +308,7 @@ describe('ask wiring: control retirement greys the original message (16.41)', ()
       cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
       nowMs: () => 0,
       copy: createCopy(),
+      notificationsEnabled: () => false,
       log: (_event, detail) => { logged.push(detail) },
       activeTurnRequestId: () => undefined,
       turnActor: () => undefined,
@@ -316,5 +324,79 @@ describe('ask wiring: control retirement greys the original message (16.41)', ()
     await new Promise(resolve => { setTimeout(resolve, 0) })
     await expect(wiring.disableControl('a-1')).resolves.toBeUndefined()
     expect(logged.some(entry => JSON.stringify(entry).includes('403'))).toBe(true)
+  })
+})
+
+describe('ask wiring: terminal notification pass-through (ISSUE-4)', () => {
+  it('passes the resolved ask actor and setting into the notification payloads', async () => {
+    const posted: Array<{ flags?: number; allowed_mentions?: { parse: string[] }; content?: string }> = []
+    const wiring = createAskWiring({
+      registry: createComponentRegistry(),
+      approvals: createApprovalStore(createKvTableStub()),
+      questions: createQuestionStore(),
+      cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
+      nowMs: () => 0,
+      copy: createCopy(),
+      notificationsEnabled: () => true,
+      log: () => {},
+      activeTurnRequestId: () => 'discord:m-1',
+      turnActor: () => USER,
+      threadOwner: () => undefined,
+      editMessage: () => Promise.resolve({ stored: true }),
+      postMessage: (_threadId, payload) => {
+        posted.push(payload as { flags?: number; allowed_mentions?: { parse: string[] }; content?: string })
+        return Promise.resolve({ stored: true, messageId: 'm-1' })
+      },
+    })
+
+    wiring.onApprovalRequested({
+      sessionId: 'sess-1', threadId: 'thread-1', rpcId: 'rpc-1', approvalId: 'a-1',
+      toolName: 'bash', expiresAtMs: 60_000,
+    })
+    await vi.waitFor(() => { expect(posted).toHaveLength(1) })
+    // The ask pings the resolved invoker (active-turn actor first).
+    expect(posted[0]?.flags).toBe(0)
+    expect(posted[0]?.allowed_mentions).toEqual({ parse: ['users'] })
+    expect(posted[0]?.content).toContain(`<@${USER}>`)
+
+    wiring.onQuestionRequested({
+      sessionId: 'sess-1', threadId: 'thread-1', rpcId: 'ask-1', expiresAtMs: 1_800_000,
+      questions: [{ id: 'q1', question: 'Proceed?', options: [{ label: 'yes' }] }],
+    })
+    await vi.waitFor(() => { expect(posted).toHaveLength(2) })
+    expect(posted[1]?.flags).toBe(0)
+    expect(posted[1]?.allowed_mentions).toEqual({ parse: ['users'] })
+    expect(posted[1]?.content).toContain(`<@${USER}>`)
+  })
+
+  it('keeps the ask payloads byte-identical when notifications are off', async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const wiring = createAskWiring({
+      registry: createComponentRegistry(),
+      approvals: createApprovalStore(createKvTableStub()),
+      questions: createQuestionStore(),
+      cancelPort: { cancel: () => Promise.resolve({ outcome: 'accepted' }) },
+      nowMs: () => 0,
+      copy: createCopy(),
+      notificationsEnabled: () => false,
+      log: () => {},
+      activeTurnRequestId: () => 'discord:m-1',
+      turnActor: () => USER,
+      threadOwner: () => undefined,
+      editMessage: () => Promise.resolve({ stored: true }),
+      postMessage: (_threadId, payload) => {
+        posted.push(payload as Record<string, unknown>)
+        return Promise.resolve({ stored: true, messageId: 'm-1' })
+      },
+    })
+
+    wiring.onApprovalRequested({
+      sessionId: 'sess-1', threadId: 'thread-1', rpcId: 'rpc-1', approvalId: 'a-1',
+      toolName: 'bash', expiresAtMs: 60_000,
+    })
+    await vi.waitFor(() => { expect(posted).toHaveLength(1) })
+    expect(posted[0]?.flags).toBe(DISCORD_SUPPRESS_NOTIFICATIONS_FLAG)
+    expect('allowed_mentions' in (posted[0] ?? {})).toBe(false)
+    expect(String(posted[0]?.content)).not.toContain('<@')
   })
 })

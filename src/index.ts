@@ -24,10 +24,17 @@ import { startDiscordAdapter, type BindingsProbe, type DiscordAdapterRuntime } f
 import { createModelPort, createPermissionPort, createWorkspaceCatalogPort, createWorkspaceResolver, readWorkspaceDetail, promptSession, createSessionViaProxy, cancelSessionViaProxy, steerSession, removeQueueItemViaProxy, resolveHostFace } from './dsh/host-face.js'
 import { createApprovalStore, type ApprovalRecord } from './features/approval-store.js'
 import { createAskWiring, questionItemsOf } from './features/ask-wiring.js'
+import { planTerminalNotification } from './features/terminal-notify.js'
 import { sweepExpiredApprovals } from './features/approval-expiry.js'
 import { sweepExpiredQuestions, type DshTurnCancelPort } from './features/question-expiry.js'
 import { createQuestionStore, questionBoundsError } from './features/question-store.js'
 import { createTrailingSingleFlight } from './features/single-flight.js'
+import {
+  createDiscordGuidanceText,
+  createGuidanceProbeSink,
+  registerDiscordGuidance,
+  type DshSystemPromptFace,
+} from './features/discord-guidance.js'
 import { ADAPTER_VERSION } from './version.js'
 import { handleSelectInput, handleModalSubmit, type QuestionRoutingDeps } from './features/question-routing.js'
 import { attachmentRejectionCopy, createCopy, permissionPresetLabel, type CopyTable } from './i18n.js'
@@ -54,6 +61,8 @@ import { collectImages, createSafeImageDownloadPort } from './features/image-col
 import { collectFiles, stripAttachedFileBlocks } from './features/file-collection.js'
 import { createHttpFetchPort } from './features/image-download.js'
 import { startLiveRender } from './stream/live.js'
+import { createDeliverableDelivery } from './features/deliverable-delivery.js'
+import { resolveSessionWorkingRoot } from './dsh/session-root.js'
 import type { ChannelBinding, ThreadBinding } from './state/records.js'
 import type { PolicyTable } from './policy/authorization.js'
 import { planWorkspaceChannel, workspaceChannelName, type ChannelBindingState } from './features/workspace-channel.js'
@@ -389,6 +398,19 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
             : { outcome: 'unknown' as const }
       },
     }
+    /**
+     * The durable thread binding's creator: the person who opened the thread
+     * (the fallback ask actor, and the terminal-notification invoker when the
+     * active turn is gone).
+     */
+    const threadCreator = (threadId: string): string | undefined => {
+      for (const key of threadTable.keys()) {
+        if (!key.endsWith(`:${threadId}`)) continue
+        const createdBy = threadTable.get(key)?.createdBy
+        if (typeof createdBy === 'string' && createdBy !== '') return createdBy
+      }
+      return undefined
+    }
     const askWiring = createAskWiring({
       registry: sharedRegistry,
       approvals: approvalsStore,
@@ -399,14 +421,10 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       log: rpcLog,
       activeTurnRequestId: sessionId => turnTracker.active(sessionId)?.requestId,
       turnActor: requestId => turnActors.get(requestId),
-      threadOwner: threadId => {
-        for (const key of threadTable.keys()) {
-          if (!key.endsWith(`:${threadId}`)) continue
-          const createdBy = threadTable.get(key)?.createdBy
-          if (typeof createdBy === 'string' && createdBy !== '') return createdBy
-        }
-        return undefined
-      },
+      threadOwner: threadCreator,
+      // ISSUE-4: the ask views only add their unsuppressed+mention variant
+      // when terminal notifications are on (off = today's bytes).
+      notificationsEnabled: () => current.terminalNotifications,
       postMessage: async (threadId, payload) => {
         const rest = await sharedRest()
         if (rest === undefined) return { stored: false, reason: 'rest unavailable' }
@@ -758,15 +776,13 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       })
     }
 
-    // ── Reconciliation (reconciliation spec): on READY, verify every
-    // persisted mapping against the DSH baseline and Discord's live
-    // surface. Retirement ever deletes only adapter records; unverifiable
+    // ── Reconciliation (reconciliation spec): on every successful Gateway
+    // handshake (READY and RESUMED alike), verify every persisted mapping
+    // against the DSH baseline and Discord's live surface. A trigger landing
+    // mid-pass is not dropped: the trailing flight queues exactly one rerun
+    // (RT-10). Retirement ever deletes only adapter records; unverifiable
     // mappings stay blocked (logged) rather than guessed away.
-    let reconciling = false
-    const reconcileOnReady = async (): Promise<void> => {
-      if (reconciling) return
-      reconciling = true
-      try {
+    const reconcileOnReady = createTrailingSingleFlight(async (): Promise<void> => {
         const rest = await sharedRest()
         if (rest === undefined) return
         const catalog = await catalogPort.listWorkspaces()
@@ -899,10 +915,9 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
           hostEvents.track(record.sessionId, trackSeedForRecord(record))
         }
         rpcLog('discord_reconcile_done', {})
-      } finally {
-        reconciling = false
-      }
-    }
+      }, {
+        onThrew: cause => { rpcLog('discord_ready_reconcile_failed', String(cause)) },
+      })
 
     // ── Retention sweep: completed intents age out on the durable table;
     // interaction records are still process-local stubs and thus omitted.
@@ -1009,6 +1024,28 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       for (const [, record] of threadTable.entries()) bound.add(record.sessionId)
       return bound
     }
+
+    // ── Discord channel guidance (ISSUE-3): one global systemPrompt.context
+    // section, host-native only (RT-01). Membership is re-derived from the
+    // live thread-binding table on every assembly (RT-03), so a retired or
+    // forgotten binding stops the directive on the very next turn. The
+    // optional ctx.get keeps the plugin booting on a host without the
+    // service (RT-04); the shipped `inject` declaration stays unchanged.
+    // Probe lines are instrumentation for the CP3 live merge gate only:
+    // `DSH_DISCORD_GUIDANCE_PROBE=1` turns them on, otherwise they are inert.
+    const systemPrompt = ctx.get('systemPrompt') as DshSystemPromptFace | undefined
+    const guidanceProbe = process.env['DSH_DISCORD_GUIDANCE_PROBE'] === '1'
+    ctx.effect(() => registerDiscordGuidance({
+      systemPrompt,
+      text: createDiscordGuidanceText({
+        pluginEnabled: () => current.enabled,
+        settingEnabled: () => current.discordGuidance,
+        fileDeliveryEnabled: () => current.fileDelivery.enabled,
+        isDiscordBound: sessionId => boundSessionIdSet().has(sessionId),
+        log: rpcLog,
+      }, guidanceProbe ? createGuidanceProbeSink(diag) : undefined),
+      log: rpcLog,
+    }), 'dsh-discord channel guidance')
 
     const postChannelNotice = async (channelId: string, content: string): Promise<void> => {
       const rest = await sharedRest()
@@ -1695,7 +1732,14 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       questions: questionsStore,
       status: statusTracker,
       registry: sharedRegistry,
-      onReady: () => { diag('gateway-ready'); return reconcileOnReady() },
+      // Both successful handshakes (READY, RESUMED) prove the connection and
+      // trigger the self-healing sweep; the trailing flight serializes it
+      // (RT-10). The flight is fire-and-forget by design: failures surface
+      // through onThrew/rpcLog, never through a caller.
+      onReady: dispatch => {
+        diag('gateway-established', { dispatch })
+        reconcileOnReady()
+      },
       routeInteraction: (event, token) => {
         // The router speaks the interaction dialect only (compose forwards
         // interactions exclusively).
@@ -1743,9 +1787,20 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
     // The 0.1.6 event bridge: every session the adapter tracks (create,
     // adopt, resume, prompt) joins one fan-in stream of live frames.
     const liveRef: { current: ReturnType<typeof startLiveRender> | undefined } = { current: undefined }
+    // present() file delivery (ISSUE-2, default off): live-only, at-most-once,
+    // and uploaded through the same shared REST bucket as chat traffic. The
+    // module holds only a bounded in-memory dedupe set, so no dispose.
+    const deliverableDelivery = createDeliverableDelivery({
+      setting: () => current.fileDelivery,
+      resolveRoot: sessionId => resolveSessionWorkingRoot(dsh.sessionQuery, sessionId, { log: rpcLog }),
+      rest: sharedRest,
+      copy: () => copy,
+      log: rpcLog,
+    })
     liveRef.current = startLiveRender({
       frames: signal => hostEvents.stream(signal),
       threadForSession,
+      deliverPresented: input => { deliverableDelivery.deliver(input) },
       delivery: {
         send: async (request) => {
           const rest = await sharedRest()
@@ -1774,6 +1829,32 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
           } else {
             rpcLog('discord_live_send_failed', { channelId: request.channelId, outcome: sent.outcome })
           }
+          return { outcome: 'failed' }
+        },
+        // ISSUE-4: the one unsuppressed message class. Same nonce
+        // reconciliation as send — an unobservable ping is never blind-resent.
+        notify: async (request) => {
+          const rest = await sharedRest()
+          if (rest === undefined) return { outcome: 'failed' }
+          const nonce = newNonce()
+          const sent = await rest.request<{ id?: string } | undefined>('POST', `/channels/${request.channelId}/messages`, {
+            content: request.content,
+            flags: request.flags,
+            allowed_mentions: request.allowedMentions,
+            nonce,
+          })
+          if (sent.outcome === 'completed') return { outcome: 'completed' }
+          if (sent.outcome === 'unknown') {
+            const reconciled = await findSentMessageByNonce(rest, request.channelId, nonce)
+            if (reconciled !== undefined) return { outcome: 'completed' }
+            rpcLog('discord_terminal_notify_unknown', { channelId: request.channelId })
+            return { outcome: 'unknown' }
+          }
+          rpcLog('discord_terminal_notify_failed', {
+            channelId: request.channelId,
+            status: sent.status,
+            error: sent.error,
+          })
           return { outcome: 'failed' }
         },
         edit: async (request) => {
@@ -1842,6 +1923,19 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
         else queueSnapshots.set(sessionId, items)
       },
       turnErrorCopy: () => copy.turnFailed,
+      // ISSUE-4: exactly one unsuppressed ping per terminal turn state, with
+      // the thread creator as invoker when resolvable (Web-origin turns on a
+      // bound session have none → no mention). Off = today's silent bytes.
+      terminalNotify: input => {
+        const invokerId = threadCreator(input.threadId)
+        return planTerminalNotification({
+          kind: input.kind,
+          enabled: current.terminalNotifications,
+          ...(invokerId === undefined ? {} : { invokerId }),
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          copy,
+        })
+      },
       onTurnEnded: (sessionId, info) => {
         const turn = turnTracker.active(sessionId)
         if (turn !== undefined) {

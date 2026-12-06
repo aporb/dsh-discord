@@ -8,10 +8,12 @@
 
 import { describe, expect, it } from 'vitest'
 
+import { createCopy } from '../src/i18n.js'
+import { planTerminalNotification } from '../src/features/terminal-notify.js'
 import { startLiveRender, type LiveDeliveryPort, type LiveFrame } from '../src/stream/live.js'
 
 function createDelivery(sendOutcomes: Array<'completed' | 'unknown' | 'failed'> = []) {
-  const calls: Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete'; channelId: string; messageId?: string; content?: string }> = []
+  const calls: Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete' | 'notify'; channelId: string; messageId?: string; content?: string; flags?: number; allowedMentions?: { parse: string[] } }> = []
   let messageCounter = 0
   const delivery: LiveDeliveryPort = {
     send: (request) => {
@@ -36,6 +38,16 @@ function createDelivery(sendOutcomes: Array<'completed' | 'unknown' | 'failed'> 
     },
     delete: (request) => {
       calls.push({ kind: 'delete', channelId: request.channelId, messageId: request.messageId })
+      return Promise.resolve({ outcome: 'completed' })
+    },
+    notify: (request) => {
+      calls.push({
+        kind: 'notify',
+        channelId: request.channelId,
+        content: request.content,
+        flags: request.flags,
+        allowedMentions: request.allowedMentions,
+      })
       return Promise.resolve({ outcome: 'completed' })
     },
   }
@@ -95,7 +107,25 @@ async function drive(frames: LiveFrame[], options: {
   userEchoCopy?: () => { label: string; nonText: string; truncated: string }
   /** Permission system-line copy provider (16.62). */
   permissionLineCopy?: () => { line: (preset: string) => string }
-}): Promise<Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete'; channelId: string; messageId?: string; content?: string }>> {
+  /** Deliverable delivery seam (ISSUE-2): present() file events. */
+  deliverPresented?: (input: {
+    sessionId: string
+    threadId: string
+    data: Record<string, unknown>
+    seq?: number
+    carrier?: 'snapshot' | 'live'
+  }) => void
+  /** Terminal-notification planner (ISSUE-4); undefined keeps today's silence. */
+  terminalNotify?: (input: {
+    kind: 'turn-completed' | 'turn-failed'
+    sessionId: string
+    threadId: string
+    turnId?: string
+    reason?: string
+  }) => ReturnType<typeof planTerminalNotification>
+  /** Existing silent failure-line copy (today's behavior when notify is off). */
+  turnErrorCopy?: () => (reason: string) => string
+}): Promise<Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete' | 'notify'; channelId: string; messageId?: string; content?: string; flags?: number; allowedMentions?: { parse: string[] } }>> {
   const { delivery, calls } = options.delivery !== undefined
     ? { delivery: options.delivery, calls: [] }
     : createDelivery(options.sendOutcomes ?? [])
@@ -123,6 +153,9 @@ async function drive(frames: LiveFrame[], options: {
     ...(options.userEchoCopy === undefined ? {} : { userEchoCopy: options.userEchoCopy }),
     ...(options.echoRedact === undefined ? {} : { echoRedact: options.echoRedact }),
     ...(options.permissionLineCopy === undefined ? {} : { permissionLineCopy: options.permissionLineCopy }),
+    ...(options.deliverPresented === undefined ? {} : { deliverPresented: options.deliverPresented }),
+    ...(options.terminalNotify === undefined ? {} : { terminalNotify: options.terminalNotify }),
+    ...(options.turnErrorCopy === undefined ? {} : { turnErrorCopy: options.turnErrorCopy }),
   })
   await gate
   await new Promise(resolve => { setTimeout(resolve, 10) })
@@ -1090,5 +1123,178 @@ describe('queue-admission typing restarts (F4)', () => {
 
     const typingCount = calls.filter(call => call.kind === 'typing').length
     expect(typingCount).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe('deliverables/presented forwarding (ISSUE-2)', () => {
+  it('forwards a live deliverables/presented event to the delivery port', async () => {
+    const delivered: Array<{
+      sessionId: string
+      threadId: string
+      data: Record<string, unknown>
+      seq?: number
+      carrier?: 'snapshot' | 'live'
+    }> = []
+    const frame: LiveFrame = {
+      type: 'session/event',
+      sessionId: 'sess-1',
+      event: {
+        type: 'deliverables/presented',
+        data: { turn: 1, callId: 'call-1', files: [{ path: 'out/report.pdf', description: 'the report' }] },
+      },
+      seq: 42,
+      carrier: 'live',
+    }
+    await drive([frame], {
+      threadForSession: () => 'thread-1',
+      deliverPresented: input => { delivered.push(input) },
+    })
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toMatchObject({
+      sessionId: 'sess-1',
+      threadId: 'thread-1',
+      seq: 42,
+      carrier: 'live',
+    })
+    expect(delivered[0]?.data).toMatchObject({ callId: 'call-1' })
+  })
+
+  it('does not forward a snapshot-carried deliverables/presented event', async () => {
+    const delivered: unknown[] = []
+    const frame: LiveFrame = {
+      type: 'session/event',
+      sessionId: 'sess-1',
+      event: {
+        type: 'deliverables/presented',
+        data: { turn: 1, callId: 'call-1', files: [{ path: 'out/report.pdf' }] },
+      },
+      seq: 41,
+      carrier: 'snapshot',
+    }
+    await drive([frame], {
+      threadForSession: () => 'thread-1',
+      deliverPresented: input => { delivered.push(input) },
+    })
+    // Opening snapshots replay journal history; a crash-before-turn-end
+    // replay must never reach the upload path (RT-14).
+    expect(delivered).toHaveLength(0)
+  })
+})
+
+describe('terminal notifications (ISSUE-4)', () => {
+  const USER = '111111111111111111'
+  const copy = createCopy()
+
+  /** A live-carried frame: only live carriers may notify (replay must not ping). */
+  function liveEvent(sessionId: string, type: string, data: Record<string, unknown>, seq = 1): LiveFrame {
+    return { type: 'session/event', sessionId, event: { type, data }, seq, carrier: 'live' }
+  }
+
+  function planner(enabled = true, invokerId = USER) {
+    return (input: {
+      kind: 'turn-completed' | 'turn-failed'
+      sessionId: string
+      threadId: string
+      turnId?: string
+      reason?: string
+    }) => planTerminalNotification({
+      kind: input.kind,
+      enabled,
+      invokerId,
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+      copy,
+    })
+  }
+
+  it('posts exactly one terminal notification on turn end and none on deltas or edits', async () => {
+    const calls = await drive([
+      liveEvent('sess-1', 'turn/start', { turn: 1 }, 1),
+      liveEvent('sess-1', 'step/start', { turn: 1, step: 1 }, 2),
+      liveEvent('sess-1', 'assistant/chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'All done.' } }, 3),
+      liveEvent('sess-1', 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'All done.' }] },
+      }, 4),
+      liveEvent('sess-1', 'turn/end', { turn: 1, reason: { kind: 'stop' } }, 5),
+    ], { threadForSession: () => 'thread-1', terminalNotify: planner() })
+
+    const notifications = calls.filter(call => call.kind === 'notify')
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.flags).toBe(0)
+    expect(notifications[0]?.allowedMentions).toEqual({ parse: ['users'] })
+    expect(notifications[0]?.content?.match(/<@/gu)).toHaveLength(1)
+    expect(notifications[0]?.content).toContain(`<@${USER}>`)
+    // Streaming hits the ordinary (silent) send/edit path, never the notify port.
+    const streamTraffic = calls.filter(call => call.kind === 'send' || call.kind === 'edit')
+    expect(streamTraffic.length).toBeGreaterThan(0)
+    expect(calls.filter(call => call.kind === 'typing').length).toBeGreaterThan(0)
+  })
+
+  it('upgrades the failure line to the single unsuppressed failure message without a second message', async () => {
+    const calls = await drive([
+      liveEvent('sess-1', 'turn/start', { turn: 1 }, 1),
+      liveEvent('sess-1', 'turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider boom' } } }, 2),
+    ], {
+      threadForSession: () => 'thread-1',
+      terminalNotify: planner(),
+      // Production supplies this; with a notification it must never be used.
+      turnErrorCopy: () => copy.turnFailed,
+    })
+
+    const notifications = calls.filter(call => call.kind === 'notify')
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.flags).toBe(0)
+    expect(notifications[0]?.content).toContain('provider boom')
+    expect(notifications[0]?.content).toContain(copy.notifyTurnFailed('provider boom'))
+    // Exactly one message: the silent failure line was upgraded, not doubled.
+    const silentFailureLines = calls.filter(call => call.kind === 'send' && (call.content ?? '').includes('This turn failed'))
+    expect(silentFailureLines).toHaveLength(0)
+    expect(notifications[0]?.content?.match(/<@/gu)).toHaveLength(1)
+  })
+
+  it('does not notify for a snapshot-carried turn/end', async () => {
+    const snapshotEvent = (type: string, data: Record<string, unknown>, seq: number): LiveFrame => ({
+      type: 'session/event',
+      sessionId: 'sess-1',
+      event: { type, data },
+      seq,
+      carrier: 'snapshot',
+    })
+    const calls = await drive([
+      snapshotEvent('turn/start', { turn: 1 }, 1),
+      snapshotEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }, 2),
+    ], { threadForSession: () => 'thread-1', terminalNotify: planner() })
+    // Restart/catch-up replay of history must never ping.
+    expect(calls.filter(call => call.kind === 'notify')).toHaveLength(0)
+  })
+
+  it('notifies once when the same turn id is processed twice', async () => {
+    const calls = await drive([
+      liveEvent('sess-1', 'turn/start', { turn: 7 }, 1),
+      liveEvent('sess-1', 'turn/end', { turn: 7, reason: { kind: 'stop' } }, 2),
+      // A duplicate terminal record (double dispatch) must not ping twice.
+      liveEvent('sess-1', 'turn/end', { turn: 7, reason: { kind: 'stop' } }, 3),
+    ], { threadForSession: () => 'thread-1', terminalNotify: planner() })
+    expect(calls.filter(call => call.kind === 'notify')).toHaveLength(1)
+  })
+
+  it('keeps the existing silent failure line when terminalNotifications is off', async () => {
+    const calls = await drive([
+      liveEvent('sess-1', 'turn/start', { turn: 1 }, 1),
+      liveEvent('sess-1', 'turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider boom' } } }, 2),
+    ], {
+      threadForSession: () => 'thread-1',
+      terminalNotify: planner(false),
+      turnErrorCopy: () => copy.turnFailed,
+    })
+    expect(calls.filter(call => call.kind === 'notify')).toHaveLength(0)
+    // Today's bytes: one silent line through the ordinary send path.
+    const failureLines = calls.filter(call => call.kind === 'send' && (call.content ?? '').includes('This turn failed'))
+    expect(failureLines).toHaveLength(1)
+    expect(failureLines[0]?.content).toContain('provider boom')
+    // The silent send carries no mention/parse relaxation at this layer.
+    expect(failureLines[0]?.flags).toBeUndefined()
+    expect(failureLines[0]?.allowedMentions).toBeUndefined()
   })
 })
