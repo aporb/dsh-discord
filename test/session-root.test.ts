@@ -146,4 +146,47 @@ describe('session working root', () => {
       vi.useRealTimers()
     }
   })
+
+  it('logs an error code, never a path, when observation or disposal fails', async () => {
+    // HY-3: assert the detail payload itself. Node fs/RPC error messages embed
+    // absolute paths; the diagnostics carry a stable code instead and never
+    // the message, or a local plugin log would leak the session root.
+    const secrets = '/abs/secret/session-root'
+    const logs: Array<{ event: string; detail: unknown }> = []
+    const log = (event: string, detail?: unknown): void => { logs.push({ event, detail }) }
+
+    // A real fs/RPC code is preserved; the path-bearing message is not.
+    const enoent = Object.assign(new Error(`ENOENT: no such file or directory, open '${secrets}'`), { code: 'ENOENT' })
+    await expect(resolveSessionWorkingRoot({
+      observeSession: () => Promise.reject(enoent),
+    }, 'sess-1', { log })).resolves.toEqual({ outcome: 'unavailable', reason: 'observe-failed' })
+
+    // A code-less Error degrades to the generic 'error'.
+    await expect(resolveSessionWorkingRoot({
+      observeSession: () => Promise.reject(new Error(`failed at ${secrets}`)),
+    }, 'sess-1', { log })).resolves.toEqual({ outcome: 'unavailable', reason: 'observe-failed' })
+
+    // Disposal rejection follows the same code-only rule.
+    const disposalFailure = Object.assign(new Error(`EBADF: bad file descriptor, close '${secrets}'`), { code: 'EBADF' })
+    const observation = {
+      projections: { values: { workingDirectory: '/tmp/project' } },
+      [Symbol.asyncDispose]: () => Promise.reject(disposalFailure),
+    } as unknown as Observation
+    await expect(resolveSessionWorkingRoot(faceReturning(observation), 'sess-1', { log }))
+      .resolves.toEqual({ outcome: 'resolved', root: '/tmp/project' })
+    await vi.waitFor(() => {
+      expect(logs.map(item => item.event)).toContain('discord_session_root_dispose_threw')
+    })
+
+    const observeFailures = logs.filter(item => item.event === 'discord_session_root_observe_failed')
+    expect(observeFailures).toHaveLength(2)
+    expect(observeFailures[0]?.detail).toEqual({ code: 'ENOENT' })
+    expect(observeFailures[1]?.detail).toEqual({ code: 'error' })
+    expect(logs.find(item => item.event === 'discord_session_root_dispose_threw')?.detail)
+      .toEqual({ code: 'EBADF' })
+    for (const { detail } of logs) {
+      expect(JSON.stringify(detail)).not.toContain(secrets)
+      expect(JSON.stringify(detail)).not.toContain('/')
+    }
+  })
 })

@@ -18,6 +18,8 @@
 
 import { isAbsolute } from 'node:path'
 
+import { errorCode } from './error-code.js'
+
 export type SessionRootResult =
   | { outcome: 'resolved'; root: string }
   | { outcome: 'unavailable'; reason: 'absent' | 'not-absolute' | 'observe-failed' | 'timeout' }
@@ -69,10 +71,10 @@ function disposeObservation(
   if (typeof dispose !== 'function') return
   try {
     Promise.resolve(dispose.call(observation)).catch((cause: unknown) => {
-      log?.('discord_session_root_dispose_threw', { cause: String(cause) })
+      log?.('discord_session_root_dispose_threw', { code: errorCode(cause) })
     })
   } catch (cause) {
-    log?.('discord_session_root_dispose_threw', { cause: String(cause) })
+    log?.('discord_session_root_dispose_threw', { code: errorCode(cause) })
   }
 }
 
@@ -95,7 +97,7 @@ export async function resolveSessionWorkingRoot(
   try {
     pending = face.observeSession(sessionId)
   } catch (cause) {
-    log?.('discord_session_root_observe_failed', { cause: String(cause) })
+    log?.('discord_session_root_observe_failed', { code: errorCode(cause) })
     return { outcome: 'unavailable', reason: 'observe-failed' }
   }
   let observation: Awaited<ReturnType<SessionObservationFace['observeSession']>>
@@ -111,7 +113,7 @@ export async function resolveSessionWorkingRoot(
       )
       return { outcome: 'unavailable', reason: 'timeout' }
     }
-    log?.('discord_session_root_observe_failed', { cause: String(cause) })
+    log?.('discord_session_root_observe_failed', { code: errorCode(cause) })
     return { outcome: 'unavailable', reason: 'observe-failed' }
   }
   try {

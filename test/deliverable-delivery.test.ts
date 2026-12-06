@@ -29,6 +29,7 @@ import {
 } from '../src/features/deliverable-delivery.js'
 import type { MultipartBody, SharedRestClient } from '../src/discord/rest.js'
 import type { SessionRootResult } from '../src/dsh/session-root.js'
+import { errorCode } from '../src/dsh/error-code.js'
 import { createCopy, type CopyTable } from '../src/i18n.js'
 
 type UploadOutcome = 'completed' | 'unknown' | 'rejected'
@@ -81,6 +82,7 @@ interface Harness {
   uploads: UploadCall[]
   lines: LineCall[]
   logs: string[]
+  logDetails: Array<{ event: string; detail: unknown }>
   rootCalls: string[]
 }
 
@@ -93,6 +95,7 @@ function createHarness(root: string, options: {
 } = {}): Harness {
   const fake = createFakeRest(options.outcomes)
   const logs: string[] = []
+  const logDetails: Array<{ event: string; detail: unknown }> = []
   const rootCalls: string[] = []
   const deps: DeliverableDeliveryDeps = {
     setting: () => ({ enabled: options.enabled ?? true }),
@@ -103,13 +106,17 @@ function createHarness(root: string, options: {
     },
     rest: () => Promise.resolve(options.rest ?? fake.client),
     copy: () => testCopy(),
-    log: event => { logs.push(event) },
+    log: (event, detail) => {
+      logs.push(event)
+      logDetails.push({ event, detail })
+    },
   }
   return {
     deliver: createDeliverableDelivery(deps).deliver,
     uploads: fake.uploads,
     lines: fake.lines,
     logs,
+    logDetails,
     rootCalls,
   }
 }
@@ -517,5 +524,51 @@ describe('deliverable delivery', () => {
     await waitFor(() => harness.logs.includes('discord_deliverable_threw'), 'threw log')
     expect(harness.uploads).toHaveLength(0)
     expect(harness.lines).toHaveLength(0)
+  })
+
+  it('never logs an absolute root path when a deliverable read fails', async () => {
+    // HY-3: assert the DETAIL payload, not just the event name. Node fs
+    // errors embed the absolute path in `message`; diagnostics carry the
+    // stable code only, or a local plugin log leaks the session root.
+    const root = await makeRoot()
+    const harness = createHarness(root)
+    // The declared file cannot be read (missing): the refusal detail names
+    // the basename only, never the host path.
+    harness.deliver(presented([{ path: 'missing.txt' }]))
+    await waitFor(() => harness.logs.includes('discord_deliverable_refused'), 'refused log')
+    const refused = harness.logDetails.find(item => item.event === 'discord_deliverable_refused')
+    expect(refused?.detail).toEqual({ threadId: 'thread-1', file: 'missing.txt', reason: 'missing' })
+    expect(JSON.stringify(refused?.detail)).not.toContain(root)
+
+    // The cause-carrying root diagnostic keeps a stable code: a root that
+    // cannot be realpath'd logs ENOENT (the path-bearing message is dropped).
+    const missingRoot = path.join(root, 'does-not-exist')
+    const rootHarness = createHarness(missingRoot)
+    rootHarness.deliver(presented([{ path: 'x.txt' }]))
+    await waitFor(() => rootHarness.logs.includes('discord_deliverable_root_unavailable'), 'root-unavailable log')
+    const rootFailed = rootHarness.logDetails.find(item => item.event === 'discord_deliverable_root_unavailable')
+    expect(rootFailed?.detail).toEqual({ sessionId: 'sess-1', reason: 'unreadable', code: 'ENOENT' })
+    expect(JSON.stringify(rootFailed?.detail)).not.toContain(missingRoot)
+
+    // The detached top-level catch logs a code too (a code-less cause is 'error').
+    const threwHarness = createHarness(root, { throwRoot: true })
+    threwHarness.deliver(presented([{ path: 'missing.txt' }]))
+    await waitFor(() => threwHarness.logs.includes('discord_deliverable_threw'), 'threw log')
+    const threw = threwHarness.logDetails.find(item => item.event === 'discord_deliverable_threw')
+    expect(threw?.detail).toEqual({ threadId: 'thread-1', code: 'error' })
+
+    // The shared helper's cause contract: a real fs/RPC code is preserved; a
+    // code-less Error and a string cause degrade to the generic 'error'.
+    const secrets = '/abs/secret/session-root'
+    expect(errorCode(Object.assign(new Error(`ENOENT: open '${secrets}'`), { code: 'ENOENT' }))).toBe('ENOENT')
+    expect(errorCode(new Error(`failed at ${secrets}`))).toBe('error')
+    expect(errorCode(`string cause at ${secrets}`)).toBe('error')
+    expect(errorCode(undefined)).toBe('error')
+    expect(errorCode({ code: '' })).toBe('error')
+
+    // No captured detail for any delivery carries a path fragment or message.
+    for (const { detail } of [...harness.logDetails, ...rootHarness.logDetails, ...threwHarness.logDetails]) {
+      expect(JSON.stringify(detail)).not.toContain('/')
+    }
   })
 })

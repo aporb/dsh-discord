@@ -13,7 +13,7 @@ import { createThreadRenderModel, type ThreadRenderModel } from './render-model.
 import { createUpdateScheduler, type UpdateScheduler } from './update-scheduler.js'
 import { createTypingLifecycle, type TypingLifecycle } from './typing.js'
 import { createToolActivitySurface, type ToolActivitySurface, type ToolRow } from './tool-view.js'
-import { createAnswerFinalizer, type AnswerFinalizer } from './finalizer.js'
+import { createAnswerFinalizer, type AnswerFinalizer, type FinalizeResult } from './finalizer.js'
 import { buildOutboundMessage } from './outbound.js'
 import { splitMarkdownAware } from './markdown.js'
 import { DISCORD_MESSAGE_LIMIT, splitMessage } from './splitter.js'
@@ -22,6 +22,7 @@ import { shellCommandTitle } from './tool-view.js'
 import { discordChannelNameKey, safeTitle } from '../policy/disclosure.js'
 import type { TerminalNotification } from '../features/terminal-notify.js'
 import type { DiscordVerbosity } from '../settings.js'
+import { errorCode } from '../dsh/error-code.js'
 
 /** The mux frames the live path consumes (narrow, defensive shape). */
 export type LiveFrame =
@@ -66,6 +67,16 @@ export interface LiveDeliveryPort {
     | { outcome: 'completed' }
     | { outcome: 'failed' }
   >
+  /**
+   * Add one component row to an already-delivered message (TTS turn-end
+   * attach, ISSUE-7). PATCHes `components` only; the answer content and
+   * flags are left untouched.
+   */
+  attachComponents?(request: {
+    channelId: string
+    messageId: string
+    components: ReadonlyArray<unknown>
+  }): Promise<{ outcome: 'completed' } | { outcome: 'failed' }>
   /**
    * The ONE unsuppressed message class (ISSUE-4): terminal notifications
    * carry their own flags/mention posture. Stream sends/edits stay silent;
@@ -148,6 +159,14 @@ export interface LiveRenderDeps {
     turnId?: string
     reason?: string
   }) => TerminalNotification | undefined
+  /**
+   * Read-aloud button factory (ISSUE-7): called ONCE at turn/end with the
+   * marker-free final-answer text; returns the component row to attach to the
+   * last delivered answer message, or undefined when TTS is off/empty.
+   */
+  readAloud?: (input: { sessionId: string; threadId: string; text: string }) => {
+    components: ReadonlyArray<unknown>
+  } | undefined
   /** Turn ownership release on turn/end; `info` carries the consumed watermark. */
   onTurnEnded?: (sessionId: string, info?: { threadId: string; renderedSeq: number }) => void
 }
@@ -223,6 +242,14 @@ interface ThreadRuntime {
    * live head at its own (older) message.
    */
   stepSeq: number
+  /**
+   * The turn answer the read-aloud button attaches to (ISSUE-7): the
+   * marker-free text of the last step that produced one, the stored finalize
+   * promise (awaited at turn/end — it is detached), and the one-shot guard.
+   */
+  answerFinalize: Promise<FinalizeResult | undefined> | undefined
+  answerText: string
+  readAloudAttached: boolean
   /** The current step's first send is unobservable; never blind-resend it. */
   headAttempted: boolean
   activityAttempted: boolean
@@ -350,6 +377,9 @@ export function startLiveRender(deps: LiveRenderDeps): {
       progressPhase: undefined,
       phaseBeforeApproval: undefined,
       headFlush: undefined,
+      answerFinalize: undefined,
+      answerText: '',
+      readAloudAttached: false,
       stepSeq: 0,
       headAttempted: false,
       activityAttempted: false,
@@ -462,6 +492,9 @@ export function startLiveRender(deps: LiveRenderDeps): {
     runtime.headFlush = undefined
     runtime.headAttempted = false
     runtime.activityAttempted = false
+    runtime.answerFinalize = undefined
+    runtime.answerText = ''
+    runtime.readAloudAttached = false
     runtime.stepSeq += 1
     runtime.tools = createToolActivitySurface({ verbosity })
     runtime.toolNames = new Map<string, string>()
@@ -737,8 +770,11 @@ export function startLiveRender(deps: LiveRenderDeps): {
         // flush would read `headMessageId` before the flushed send landed
         // and post the answer as a duplicate second message (16.39). The
         // step fence is read post-settle for the same reason.
+        // Marker-free speech text (TTS-4): the visible answer keeps the
+        // interrupted marker, the read-aloud path never speaks it.
+        runtime.answerText = text
         const pendingFlush = Promise.resolve(runtime.headFlush).catch(() => undefined)
-        void pendingFlush.then((inFlightHead) => {
+        const finalizeRun: Promise<FinalizeResult | undefined> = pendingFlush.then((inFlightHead) => {
           const finalizedStepSeq = runtime.stepSeq
           const finalizer = createAnswerFinalizer({
             delivery: {
@@ -754,16 +790,20 @@ export function startLiveRender(deps: LiveRenderDeps): {
                     if (runtime.stepSeq === finalizedStepSeq && runtime.headMessageId === undefined) {
                       runtime.headMessageId = sent.messageId
                     }
-                    return { outcome: 'completed' as const }
+                    return { outcome: 'completed' as const, messageId: sent.messageId }
                   }
                   return { outcome: 'failed' as const }
                 }
                 const edited = await deps.delivery.edit({ channelId: threadId, messageId, content })
-                return edited.outcome === 'completed' ? { outcome: 'completed' } : { outcome: 'failed' }
+                return edited.outcome === 'completed'
+                  ? { outcome: 'completed' as const, messageId }
+                  : { outcome: 'failed' as const }
               },
               sendContinuation: async ({ content }) => {
                 const sent = await deps.delivery.send({ channelId: threadId, content })
-                return sent.outcome === 'completed' ? { outcome: 'completed' } : { outcome: 'failed' }
+                return sent.outcome === 'completed'
+                  ? { outcome: 'completed' as const, messageId: sent.messageId }
+                  : { outcome: 'failed' as const }
               },
             },
             headMessageId: inFlightHead ?? runtime.headMessageId ?? '',
@@ -773,7 +813,7 @@ export function startLiveRender(deps: LiveRenderDeps): {
           // leak into English threads (same rule as queueSummary above).
           const finalText = text + ANSWER_MARKER(interrupted, deps.interruptedMarker?.() ?? '*(interrupted)*')
           return finalizer.finalize(finalText)
-        }).then(result => {
+        }).then((result) => {
           // A partial finalize means the answer tail was never delivered;
           // surface it — silently dropping the suffix is the worst outcome.
           if (result.outcome === 'partial') {
@@ -783,9 +823,15 @@ export function startLiveRender(deps: LiveRenderDeps): {
               continuations: result.continuations,
             })
           }
+          return result
         }).catch((cause: unknown) => {
           deps.log?.('discord_live_finalize_threw', { threadId, cause: String(cause) })
+          return undefined
         })
+        // Stored so turn/end can await the answer's message id (TTS-3): the
+        // finalize is detached, and a send landing after turn/end would
+        // otherwise leave `lastMessageId` missing or stale.
+        runtime.answerFinalize = finalizeRun
         return
       }
       case 'tool/call': {
@@ -905,6 +951,42 @@ export function startLiveRender(deps: LiveRenderDeps): {
           if (completion !== undefined && deps.delivery.notify !== undefined) {
             notifyTerminal(threadId, completion)
           }
+        }
+        // Read-aloud (ISSUE-7, TTS-3): ONE button on the last actually
+        // delivered final-answer message of a successful live turn — never a
+        // step's intermediate answer, never tool/progress/approval rows. The
+        // step finalize is detached, so await its stored promise first; a
+        // delayed send still yields the current message id.
+        if (
+          deps.readAloud !== undefined
+          && event.carrier === 'live'
+          && errorDetail === undefined
+          && !runtime.readAloudAttached
+          && runtime.answerText !== ''
+        ) {
+          runtime.readAloudAttached = true
+          const turnAtEnd = runtime.turnId
+          const answerText = runtime.answerText
+          const pendingFinalize = runtime.answerFinalize
+          void Promise.resolve(pendingFinalize).catch(() => undefined).then(async (settled) => {
+            if (state.disposed) return
+            if (runtime.turnId !== turnAtEnd) return
+            if (settled === undefined || settled.outcome === 'skipped') return
+            const messageId = settled.lastMessageId
+            if (messageId === undefined) return
+            const row = deps.readAloud?.({ sessionId, threadId, text: answerText })
+            if (row === undefined || row.components.length === 0) return
+            const attached = await deps.delivery.attachComponents?.({
+              channelId: threadId,
+              messageId,
+              components: row.components,
+            })
+            if (attached?.outcome !== 'completed') {
+              deps.log?.('discord_tts_attach_failed', { threadId })
+            }
+          }).catch((cause: unknown) => {
+            deps.log?.('discord_tts_attach_threw', { threadId, code: errorCode(cause) })
+          })
         }
         // Watermark persist rides the same boundary (replay-fence D5): the
         // consumed high-water seq at turn end becomes the durable floor the

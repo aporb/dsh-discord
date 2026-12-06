@@ -25,6 +25,17 @@ describe('settings card model', () => {
     expect(serializeIdList('123456789012345678\n 223456789012345678 '))
       .toEqual(['123456789012345678', '223456789012345678'])
   })
+
+  it('carries the default-on fileDelivery value into the card draft and never flips an explicit override', () => {
+    // ISSUE-9 / FD-2: the card has no control for fileDelivery, so the draft
+    // carry only has to show the effective default (on) and preserve a saved
+    // false. The card save path writes staged fields only (card-form plan()),
+    // so this carry cannot flip the setting.
+    const defaults = createSettingsDraft({}) as unknown as Record<string, unknown>
+    expect(defaults['fileDelivery']).toEqual({ enabled: true })
+    const override = createSettingsDraft({ fileDelivery: { enabled: false } }) as unknown as Record<string, unknown>
+    expect(override['fileDelivery']).toEqual({ enabled: false })
+  })
 })
 
 describe('adapter status presentation (2.3)', () => {
@@ -82,5 +93,19 @@ describe('adapter status presentation (2.3)', () => {
       const view: AdapterStatusView = { token: 'configured', connection }
       expect(presentAdapterStatus(view).connectionKey.startsWith('discordStatus')).toBe(true)
     }
+  })
+})
+
+describe('settings card model: tts carry (ISSUE-7)', () => {
+  it('carries the default-off tts object into the card draft with no control path', () => {
+    // The card has no TTS control this run: the carry only has to display the
+    // truthful effective default (off / say / Ava (Premium) / 1200) and
+    // preserve a saved override, exactly like fileDelivery.
+    const defaults = createSettingsDraft({}) as unknown as Record<string, unknown>
+    expect(defaults['tts']).toEqual({ enabled: false, engine: 'say', voice: 'Ava (Premium)', lengthCap: 1200 })
+    const override = createSettingsDraft({
+      tts: { enabled: true, engine: 'qwen3', voice: 'Daniel', lengthCap: 500 },
+    }) as unknown as Record<string, unknown>
+    expect(override['tts']).toEqual({ enabled: true, engine: 'qwen3', voice: 'Daniel', lengthCap: 500 })
   })
 })

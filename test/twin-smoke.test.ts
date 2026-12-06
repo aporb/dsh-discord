@@ -70,6 +70,12 @@ describe('twin smoke: mention mainline over the real wire', () => {
   let rest: SharedRestClient
   let runtime: DiscordAdapterRuntime
   const promptCalls: Array<{ requestId: string; sessionId: string; prompt: string; mode: string }> = []
+  const voiceCalls: Array<{
+    messageId: string
+    threadId: string
+    audio: ReadonlyArray<{ url: string; filename: string; declaredSize: number; contentType: string; durationSecs?: number }>
+    text: string
+  }> = []
   const threadRows = new Map<string, ThreadBinding>()
   const rowMap = new Map<string, ChannelBinding>()
 
@@ -121,6 +127,19 @@ describe('twin smoke: mention mainline over the real wire', () => {
         texts: request.attachments.map((_attachment, index) => `file-text-${String(index)}`),
       }),
     }
+    /** Deterministic voice pipeline: proves the wire audio became one prompt. */
+    const voice = {
+      collect: (request: (typeof voiceCalls)[number]) => {
+        voiceCalls.push(request)
+        return Promise.resolve({
+          outcome: 'collected' as const,
+          prompt: 'voice transcript from the twin',
+          transcript: 'voice transcript from the twin',
+          audioSeconds: 3.04,
+          inferenceSeconds: 0.2,
+        })
+      },
+    }
     const mainline = createSessionMainline({
       threads: createThreadCreationFlow({ intents, discord: threadPort, nowMs: () => Date.now() }),
       sessions: createSessionCreationFlow({
@@ -132,6 +151,7 @@ describe('twin smoke: mention mainline over the real wire', () => {
       turns: createTurnTracker(),
       images,
       files,
+      voice,
     })
 
     runtime = startDiscordAdapter({
@@ -284,6 +304,45 @@ describe('twin smoke: mention mainline over the real wire', () => {
       prompt: '',
       mode: 'queue',
       textParts: ['file-text-0'],
+    })
+  }, 20_000)
+
+  it('carries a thread voice note through the wire into one transcript prompt (no audio bytes)', async () => {
+    const scope = discord.channel(CHANNEL)
+    const thread = await scope.waitForThread({ timeout: 10_000, predicate: t => t.name === 'hello world' })
+
+    const source = await discord.thread(thread.id).user(USER).sendMessage({
+      content: '',
+      attachments: [{
+        id: '999999999999999996',
+        filename: 'voice-message.ogg',
+        content_type: 'audio/ogg',
+        size: 36_000,
+        duration_secs: 3.04,
+        url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+      } as never],
+    })
+    await vi.waitFor(() => { expect(promptCalls).toHaveLength(6) })
+
+    // The voice pipeline saw the DECLARED audio metadata (no bytes cross the
+    // mainline boundary) and one transcript prompt was submitted.
+    expect(voiceCalls).toHaveLength(1)
+    expect(voiceCalls[0]).toMatchObject({
+      messageId: source.id,
+      threadId: thread.id,
+      text: '',
+      audio: [{
+        url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+        filename: 'voice-message.ogg',
+        declaredSize: 36_000,
+        contentType: 'audio/ogg',
+      }],
+    })
+    expect(promptCalls[5]).toEqual({
+      requestId: `discord:${source.id}`,
+      sessionId: 'sess-twin-1',
+      prompt: 'voice transcript from the twin',
+      mode: 'queue',
     })
   }, 20_000)
 })

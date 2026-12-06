@@ -31,6 +31,7 @@ import { suppressMentionSyntax } from '../policy/suppress.js'
 import type { CopyTable } from '../i18n.js'
 import type { MultipartBody, SharedRestClient } from '../discord/rest.js'
 import type { SessionRootResult } from '../dsh/session-root.js'
+import { errorCode } from '../dsh/error-code.js'
 
 /** Per-file upload cap (bytes). */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -147,12 +148,6 @@ function declaredFilesOf(data: Record<string, unknown>): DeclaredFile[] | undefi
   return files
 }
 
-function errorCode(cause: unknown): string | undefined {
-  if (typeof cause !== 'object' || cause === null) return undefined
-  const code = (cause as { code?: unknown }).code
-  return typeof code === 'string' ? code : undefined
-}
-
 /** Map an open(2) failure to the refusal reason (ELOOP = the link itself). */
 function openRefusal(cause: unknown): RefusalReason {
   const code = errorCode(cause)
@@ -202,7 +197,7 @@ export function createDeliverableDelivery(deps: DeliverableDeliveryDeps): Delive
       // symlinked temp path); a root that cannot be realpath'd is unavailable.
       return { root: resolved.root, rootReal: await realpath(resolved.root) }
     } catch (cause) {
-      deps.log('discord_deliverable_root_unavailable', { sessionId, reason: 'unreadable', cause: String(cause) })
+      deps.log('discord_deliverable_root_unavailable', { sessionId, reason: 'unreadable', code: errorCode(cause) })
       await postSilentLine(rest, threadId, copy.fileDeliveryRootUnavailable, deps.log)
       return undefined
     }
@@ -298,7 +293,7 @@ export function createDeliverableDelivery(deps: DeliverableDeliveryDeps): Delive
           ...(description === undefined ? {} : { description }),
         })
       } catch (cause) {
-        deps.log('discord_deliverable_read_failed', { threadId, file: display, cause: String(cause) })
+        deps.log('discord_deliverable_read_failed', { threadId, file: display, code: errorCode(cause) })
         refuse(display, 'unreadable')
       } finally {
         try {
@@ -306,7 +301,7 @@ export function createDeliverableDelivery(deps: DeliverableDeliveryDeps): Delive
         } catch (cause) {
           // A close failure after the bytes were read cannot invalidate the
           // delivery; log it (never throw — this runs detached).
-          deps.log('discord_deliverable_close_failed', { threadId, cause: String(cause) })
+          deps.log('discord_deliverable_close_failed', { threadId, code: errorCode(cause) })
         }
       }
     }
@@ -413,7 +408,7 @@ export function createDeliverableDelivery(deps: DeliverableDeliveryDeps): Delive
       // Detached: the renderer's frame loop must never await file I/O or an
       // upload, and a delivery throw must never escape into it.
       void run(input).catch((cause: unknown) => {
-        deps.log('discord_deliverable_threw', { threadId: input.threadId, cause: String(cause) })
+        deps.log('discord_deliverable_threw', { threadId: input.threadId, code: errorCode(cause) })
       })
     },
   }

@@ -120,3 +120,62 @@ describe('answer finalizer', () => {
     }
   })
 })
+
+describe('finalizer last-delivered message id (TTS-3 turn-end attach)', () => {
+  it('reports the head message id for a short answer', async () => {
+    const port: AnswerDeliveryPort = {
+      editHead: () => Promise.resolve({ outcome: 'completed', messageId: 'm-head' }),
+      sendContinuation: () => Promise.resolve({ outcome: 'completed' }),
+    }
+    const finalizer = createAnswerFinalizer({ delivery: port, headMessageId: 'm-head' })
+    await expect(finalizer.finalize('short answer'))
+      .resolves.toEqual({ outcome: 'finalized', editedHead: true, continuations: 0, lastMessageId: 'm-head' })
+  })
+
+  it('reports the last continuation message id for a long answer', async () => {
+    let index = 0
+    const port: AnswerDeliveryPort = {
+      editHead: () => Promise.resolve({ outcome: 'completed', messageId: 'm-head' }),
+      sendContinuation: () => {
+        index += 1
+        return Promise.resolve({ outcome: 'completed', messageId: `m-cont-${String(index)}` })
+      },
+    }
+    const finalizer = createAnswerFinalizer({ delivery: port, headMessageId: 'm-head' })
+    const long = Array.from({ length: 20 }, (_, position) => `p${String(position)} ${'y'.repeat(400)}`).join('\n\n')
+    const result = await finalizer.finalize(long)
+    expect(result.outcome).toBe('finalized')
+    if (result.outcome !== 'finalized') return
+    expect(result.continuations).toBeGreaterThan(0)
+    expect(result.lastMessageId).toBe(`m-cont-${String(result.continuations)}`)
+  })
+
+  it('reports only the last actually-delivered id on a partial finalize, and never adds components', async () => {
+    let sent = 0
+    const editHeadCalls: unknown[] = []
+    const continuationCalls: unknown[] = []
+    const port: AnswerDeliveryPort = {
+      editHead: (request) => {
+        editHeadCalls.push(request)
+        return Promise.resolve({ outcome: 'completed', messageId: 'm-head' })
+      },
+      sendContinuation: (request) => {
+        continuationCalls.push(request)
+        sent += 1
+        if (sent === 2) return Promise.resolve({ outcome: 'failed' })
+        return Promise.resolve({ outcome: 'completed', messageId: `m-cont-${String(sent)}` })
+      },
+    }
+    const finalizer = createAnswerFinalizer({ delivery: port, headMessageId: 'm-head' })
+    const long = Array.from({ length: 20 }, (_, position) => `p${String(position)} ${'z'.repeat(400)}`).join('\n\n')
+    const result = await finalizer.finalize(long)
+    expect(result.outcome).toBe('partial')
+    if (result.outcome !== 'partial') return
+    expect(result.lastMessageId).toBe('m-cont-1')
+    // No components anywhere: the finalizer's port calls carry only the
+    // message id/index and content (the button is attached at turn/end).
+    for (const request of [...editHeadCalls, ...continuationCalls]) {
+      expect(Object.keys(request as Record<string, unknown>).sort()).not.toContain('components')
+    }
+  })
+})

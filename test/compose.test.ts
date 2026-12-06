@@ -38,6 +38,9 @@ function setup(
     unboundNotice?: CompositionDeps['unboundNotice']
     attachmentNotice?: CompositionDeps['attachmentNotice']
     onReady?: (dispatch: 'READY' | 'RESUMED') => void | Promise<void>
+    voiceNotice?: CompositionDeps['voiceNotice']
+    /** Rejecting notice hooks surface as a warn record (detail-payload tests). */
+    failingVoiceNotice?: boolean
   } = {},
 ) {
   const socket = makeSocket()
@@ -45,6 +48,12 @@ function setup(
   // an injected hook is forwarded through it.
   const attachmentNotice = vi.fn((request: { channelId: string; filenames: ReadonlyArray<string> }) => {
     void hooks.attachmentNotice?.(request)
+  })
+  const loggerWarn = vi.fn((_event: string, _detail?: unknown) => {})
+  const voiceNotice = vi.fn((request: { channelId: string; kind: 'thread-only' | 'multiple' }) => {
+    if (hooks.failingVoiceNotice === true) return Promise.reject(new Error("ENOENT: no such file or directory, open '/abs/secret/root'"))
+    void hooks.voiceNotice?.(request)
+    return undefined
   })
   const admitMention = vi.fn((request: { guildId: string; channelId: string; messageId: string; workspaceId: string; prompt: string }): Promise<{ outcome: 'admitted'; threadId: string; sessionId: string }> => {
     return Promise.resolve({ outcome: 'admitted', threadId: `thread-${request.messageId}`, sessionId: 'sess-1' })
@@ -85,9 +94,11 @@ function setup(
     ...(hooks.unboundNotice === undefined ? {} : { unboundNotice: hooks.unboundNotice }),
     ...(hooks.onReady === undefined ? {} : { onReady: hooks.onReady }),
     attachmentNotice,
+    voiceNotice,
+    logger: { warn: loggerWarn },
   }
   const runtime = startDiscordAdapter(deps)
-  return { runtime, admitMention, continueInThread, status, socket, gatewaySocketRef, attachmentNotice }
+  return { runtime, admitMention, continueInThread, status, socket, gatewaySocketRef, attachmentNotice, voiceNotice, loggerWarn }
 }
 
 /** Minimal valid deps with overridable lifecycle seams (lifecycle-race tests). */
@@ -576,6 +587,96 @@ describe('composed adapter runtime', () => {
     await vi.waitFor(() => { expect(inFlight).toBe(0) })
     await new Promise(resolve => { setTimeout(resolve, 10) })
     expect(maxInFlight).toBe(1)
+  })
+
+  it('routes a thread voice note to the continuation mainline with audio metadata', async () => {
+    const { continueInThread, gatewaySocketRef } = setup('token-abc', {
+      workspaceForChannel: () => undefined,
+      sessionForThread: (_guildId, threadId) => threadId === '444444444444444444' ? 'sess-9' : undefined,
+    })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+    socket.onmessage?.(JSON.stringify({
+      op: 0, t: 'MESSAGE_CREATE', s: 3,
+      d: dispatchMessage({
+        content: '',
+        type: 0,
+        flags: 8192,
+        attachments: [{
+          id: '888888888888888888',
+          filename: 'voice-message.ogg',
+          content_type: 'audio/ogg',
+          size: 36_000,
+          duration_secs: 3.04,
+          url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+        }],
+      }).d,
+    }))
+    await vi.waitFor(() => { expect(continueInThread).toHaveBeenCalledTimes(1) })
+    expect(continueInThread.mock.calls[0]?.[0]).toMatchObject({
+      threadId: '444444444444444444',
+      sessionId: 'sess-9',
+      prompt: '',
+      voice: [{
+        url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+        filename: 'voice-message.ogg',
+        declaredSize: 36_000,
+        contentType: 'audio/ogg',
+        durationSecs: 3.04,
+      }],
+    })
+  })
+
+  it('answers a non-thread audio attachment with the voice-thread-only line and never calls the mainline', async () => {
+    const { admitMention, continueInThread, gatewaySocketRef, voiceNotice } = setup('token-abc', undefined)
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+    socket.onmessage?.(JSON.stringify({
+      op: 0, t: 'MESSAGE_CREATE', s: 4,
+      d: dispatchMessage({
+        content: '<@111111111111111111> look at this',
+        attachments: [{
+          id: '888888888888888888',
+          filename: 'voice-message.ogg',
+          content_type: 'audio/ogg',
+          size: 36_000,
+          url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+        }],
+      }).d,
+    }))
+    await vi.waitFor(() => { expect(voiceNotice).toHaveBeenCalledWith({ channelId: '444444444444444444', kind: 'thread-only' }) })
+    // The typed text still runs; it is not a voice turn.
+    await vi.waitFor(() => { expect(admitMention).toHaveBeenCalledTimes(1) })
+    expect(admitMention.mock.calls[0]?.[0]).toMatchObject({ prompt: 'look at this' })
+    expect(continueInThread).not.toHaveBeenCalled()
+  })
+
+  it('logs a code, never a path, when the voice notice itself fails', async () => {
+    // New voice-notice catches must use the shared errorCode helper: a Node
+    // fs/RPC message embeds absolute paths, so the detail payload carries a
+    // stable code only.
+    const { gatewaySocketRef, loggerWarn } = setup('token-abc', undefined, { failingVoiceNotice: true })
+    await vi.waitFor(() => { expect(gatewaySocketRef.current).toBeDefined() })
+    const socket = openGateway(gatewaySocketRef.current)
+    socket.onmessage?.(JSON.stringify({
+      op: 0, t: 'MESSAGE_CREATE', s: 5,
+      d: dispatchMessage({
+        content: '<@111111111111111111> look at this',
+        attachments: [{
+          id: '888888888888888888',
+          filename: 'voice-message.ogg',
+          content_type: 'audio/ogg',
+          size: 36_000,
+          url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+        }],
+      }).d,
+    }))
+    await vi.waitFor(() => {
+      expect(loggerWarn).toHaveBeenCalledWith('discord_voice_notice_failed', { code: 'error' })
+    })
+    const call = loggerWarn.mock.calls.find(([event]) => event === 'discord_voice_notice_failed')
+    expect(JSON.stringify(call?.[1])).not.toContain('/abs/secret/root')
+    expect(JSON.stringify(call?.[1])).not.toContain('/')
   })
 
   it('keeps terminal-close status on 4004 and never calls onReady afterwards', async () => {
