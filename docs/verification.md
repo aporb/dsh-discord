@@ -19,13 +19,51 @@ paths, and message contents are generic; no real guild, user, bot, or token valu
 |---|---|---|
 | Typecheck | `pnpm typecheck` | pass |
 | Lint | `pnpm lint` | pass (0 warnings) |
-| Tests | `pnpm test` | 98 files, 930 tests passed |
+| Tests | `pnpm test` | 110 files, 1112 tests passed (0 skipped) |
 | Build | `pnpm build` | `lib/` plus `lib/client.js` (loader id `@aporb/dsh-discord`) |
 | Install gate | `node scripts/verify-install.mjs --allow-shared-deepseek` | 5/5 pass, exit 0 |
 
 `--allow-shared-deepseek` is required because the package depends on
 `@deepseek-ai/schemastery`, a shared runtime library rather than a host-internal `dsh-*` package.
 The gate still hard-fails any `@deepseek-ai/dsh-*` runtime dependency.
+
+## Voice and outstanding-issues batch (0.2.2)
+
+A later batch on the same 0.2.2 line merged six changes and one operational step. All are
+implemented and covered by the automated gates above; the live checkpoints marked pending below
+were not part of this record.
+
+Merged changes:
+
+- **Voice-note transcription** — an inbound Discord voice note in a bound thread is transcribed
+  locally from a memory-only decode and submitted as the turn's prompt; the thread shows one silent
+  status line per note (local provider and decoder only; no cloud fallback).
+- **Read-aloud replies** — one `🔊 Read aloud` button on a turn's final answer synthesizes it
+  locally and attaches one silent audio file (default off).
+- **Opt-in Qwen3 voice tier** — an alternative read-aloud engine for an operator-provided warm
+  local server, falling back to the system voice on any failure (default off).
+- **Advisory single-orchestrator guardrail** — a second bound-session prompt context that asks the
+  model not to duplicate work or spawn parallel workstreams; advisory text only, nothing blocked.
+- **`present()` file delivery default-on** — files a turn presents attach to the bound thread by
+  default; an explicit setting still opts out.
+- **Hygiene and log redaction** — stale test counts removed, duplicate evidence annotated, and
+  deliverable log details reduced to stable error codes with no paths.
+- **Operational:** the bot's global slash commands were purged once on the live guild and
+  re-registered as guild commands.
+
+The installed artifact for this record was built from the merged head and hot-reloaded into the
+desktop profile; the automated gates above are the repository evidence.
+
+Live checkpoints:
+
+| Checkpoint | Result |
+|---|---|
+| Default-on `present()` file delivery (real attachment in a bound thread) | **PASS** |
+| Bound-only guardrail prompt context | **PASS** |
+| Real voice note → transcript → turn (V1) | **PENDING — NOT verified** |
+| Read-aloud playback on the phone (A) | **PENDING — NOT verified** |
+| Read-aloud voice-substitution check (A2) | **PENDING — NOT verified** |
+| Opt-in Qwen tier against a warm local server (B) | **PENDING — NOT verified** |
 
 ## Real-guild verification
 

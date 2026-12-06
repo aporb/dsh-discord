@@ -29,12 +29,17 @@ import { sweepExpiredApprovals } from './features/approval-expiry.js'
 import { sweepExpiredQuestions, type DshTurnCancelPort } from './features/question-expiry.js'
 import { createQuestionStore, questionBoundsError } from './features/question-store.js'
 import { createTrailingSingleFlight } from './features/single-flight.js'
+import { errorCode } from './dsh/error-code.js'
 import {
   createDiscordGuidanceText,
   createGuidanceProbeSink,
   registerDiscordGuidance,
   type DshSystemPromptFace,
 } from './features/discord-guidance.js'
+import {
+  registerDiscordGuardrail,
+  resolveDiscordGuardrail,
+} from './features/discord-guardrail.js'
 import { ADAPTER_VERSION } from './version.js'
 import { handleSelectInput, handleModalSubmit, type QuestionRoutingDeps } from './features/question-routing.js'
 import { attachmentRejectionCopy, createCopy, permissionPresetLabel, type CopyTable } from './i18n.js'
@@ -59,9 +64,25 @@ import { createSessionMainline, requestIdFor, type MainlineFileCollector, type M
 import { isPickerSession, shortId, workspaceChoices, type PickerSessionRow } from './features/session-picker.js'
 import { collectImages, createSafeImageDownloadPort } from './features/image-collection.js'
 import { collectFiles, stripAttachedFileBlocks } from './features/file-collection.js'
+import { fetchSafeAttachment } from './features/image-download.js'
+import { createFfmpegDecodePort } from './features/voice-decode.js'
+import {
+  VOICE_PROVIDER_ID,
+  createVoiceNotes,
+  type DshSpeechToTextFace,
+  type MainlineVoiceCollector,
+} from './features/voice-notes.js'
+import { createVoiceUi } from './features/voice-ui.js'
 import { createHttpFetchPort } from './features/image-download.js'
 import { startLiveRender } from './stream/live.js'
 import { createDeliverableDelivery } from './features/deliverable-delivery.js'
+import {
+  TTS_ANSWER_TTL_MS,
+  createTtsService,
+  planTtsSpeechText,
+} from './features/tts.js'
+import { createSayEngine } from './voice/tts-say.js'
+import { createQwenEngine } from './voice/tts-qwen.js'
 import { resolveSessionWorkingRoot } from './dsh/session-root.js'
 import type { ChannelBinding, ThreadBinding } from './state/records.js'
 import type { PolicyTable } from './policy/authorization.js'
@@ -520,6 +541,32 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       },
     }
     /**
+     * ONE process-wide REST client, rebuilt only when the resolved token
+     * changes. Per-route serialization lives inside the client, so concurrent
+     * sends/edits/typing into one channel queue behind each other instead of
+     * racing the bucket; every composition path goes through here.
+     */
+    let sharedRestCache: { token: string; client: SharedRestClient } | undefined
+    const sharedRest = async (): Promise<SharedRestClient | undefined> => {
+      const token = (await resolveDiscordBotToken(credentials)) ?? ''
+      if (token === '') return undefined
+      if (sharedRestCache?.token !== token) {
+        const apiBase = process.env['DSH_DISCORD_REST_BASE']
+        sharedRestCache = {
+          token,
+          client: createSharedRestClient({ token, ...(apiBase === undefined ? {} : { apiBase }) }),
+        }
+      }
+      return sharedRestCache.client
+    }
+    const withRest = async <T>(
+      run: (rest: SharedRestClient) => Promise<T>,
+    ): Promise<T | undefined> => {
+      const rest = await sharedRest()
+      if (rest === undefined) return undefined
+      return run(rest)
+    }
+    /**
      * The bounded image collection boundary (16.50): downloads ride the
      * safe-download port (allowlisted CDN hosts, capped sizes, timeout) and
      * come back base64-encoded for the prompt parts.
@@ -565,6 +612,51 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
         return { outcome: 'collected', texts: result.texts }
       },
     }
+    // ── Voice notes (ISSUE-6 / #10): optional host speechToText, local
+    // ffmpeg decode, pinned local English provider. `inject` is NOT extended:
+    // a host without voice still boots and answers with the precise line.
+    const voiceLifetime = new AbortController()
+    ctx.effect(() => () => { voiceLifetime.abort() }, 'dsh-discord voice lifetime')
+    const speechToText = ctx.get('speechToText') as DshSpeechToTextFace | undefined
+    if (speechToText === undefined) {
+      rpcLog('discord_voice_stt_absent', {})
+      diag('voice-stt-absent')
+    } else if (current.voiceInput.enabled) {
+      // Warm the local model once at composition (check/load only; a real
+      // download-required state is out of scope and surfaces as a timeout).
+      // Disabled voice input must not spend resources preparing it.
+      try {
+        const provider = speechToText.snapshot().providers.find(entry => entry.id === VOICE_PROVIDER_ID)
+        const phase = provider?.preparation?.phase ?? 'ready'
+        if (provider !== undefined && phase !== 'ready' && phase !== 'standby') {
+          rpcLog('discord_voice_prepare_started', {})
+          diag('voice-prepare-started')
+          speechToText.prepare?.(VOICE_PROVIDER_ID)
+        }
+      } catch (cause: unknown) {
+        rpcLog('discord_voice_prepare_failed', { code: errorCode(cause) })
+      }
+    }
+    const voiceUi = createVoiceUi({
+      rest: async () => {
+        const rest = await sharedRest()
+        if (rest === undefined) return undefined
+        return {
+          request: (method, path, payload) => rest.request<{ id?: unknown }>(method, path, payload),
+        }
+      },
+      log: rpcLog,
+    })
+    const voiceCollector: MainlineVoiceCollector = createVoiceNotes({
+      setting: () => current.voiceInput,
+      fetchAttachment: request => fetchSafeAttachment(createHttpFetchPort(), request),
+      decode: createFfmpegDecodePort(),
+      speech: speechToText,
+      ui: voiceUi,
+      copy,
+      log: rpcLog,
+      lifetime: voiceLifetime.signal,
+    })
     const threadFlow = createThreadCreationFlow({
       intents,
       discord: restThreadPort,
@@ -586,6 +678,7 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       turns: turnTracker,
       images: imageCollector,
       files: fileCollector,
+      voice: voiceCollector,
     })
     /** Mainline outcome → copy key; the string resolves live per language. */
     const MAINLINE_FAILURE_KEYS = {
@@ -618,7 +711,11 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       },
       continueInThread: async (request: Parameters<typeof composedMainline.continueInThread>[0]) => {
         const result = await composedMainline.continueInThread(request)
-        if (result.outcome === 'rejected' || result.outcome === 'unknown' || result.outcome === 'image-failed' || result.outcome === 'file-failed') {
+        if (result.outcome === 'voice-failed' || result.outcome === 'voice-unavailable') {
+          // The voice pipeline already owns the single visible line (ack →
+          // failure edit); record the outcome, never post a second notice.
+          rpcLog('discord_continuation_not_queued', { messageId: request.messageId, outcome: result.outcome, reason: result.reason })
+        } else if (result.outcome === 'rejected' || result.outcome === 'unknown' || result.outcome === 'image-failed' || result.outcome === 'file-failed') {
           rpcLog('discord_continuation_not_queued', { messageId: request.messageId, outcome: result.outcome })
           const notice = result.outcome === 'rejected'
             ? (attachmentRejectionCopy(result.code, result.detail, copy) ?? copy.continuationRejected)
@@ -661,32 +758,6 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       return { channels, categoryId: category.id }
     }
     /**
-     * ONE process-wide REST client, rebuilt only when the resolved token
-     * changes. Per-route serialization lives inside the client, so concurrent
-     * sends/edits/typing into one channel queue behind each other instead of
-     * racing the bucket; every composition path goes through here.
-     */
-    let sharedRestCache: { token: string; client: SharedRestClient } | undefined
-    const sharedRest = async (): Promise<SharedRestClient | undefined> => {
-      const token = (await resolveDiscordBotToken(credentials)) ?? ''
-      if (token === '') return undefined
-      if (sharedRestCache?.token !== token) {
-        const apiBase = process.env['DSH_DISCORD_REST_BASE']
-        sharedRestCache = {
-          token,
-          client: createSharedRestClient({ token, ...(apiBase === undefined ? {} : { apiBase }) }),
-        }
-      }
-      return sharedRestCache.client
-    }
-    const withRest = async <T>(
-      run: (rest: SharedRestClient) => Promise<T>,
-    ): Promise<T | undefined> => {
-      const rest = await sharedRest()
-      if (rest === undefined) return undefined
-      return run(rest)
-    }
-    /**
      * Reconcile an unobservable message send (rest.ts contract): the send
      * carried a nonce, so a message that actually landed is findable among
      * the channel's recent messages — authored by this bot. `undefined`
@@ -710,6 +781,68 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
         if (typeof record['id'] === 'string') return record['id']
       }
       return undefined
+    }
+    // ── On-demand read-aloud (ISSUE-7, default off) ─────────────────────
+    // The plugin-lifetime abort kills `say`/ffmpeg children, cancels Qwen HTTP
+    // requests and forbids any post-dispose upload. The say engine validates
+    // the configured voice async (never blocking boot); the opt-in qwen3 tier
+    // is a thin client for the operator's warm loopback server and falls back
+    // to `say` with one notice line whenever it is down/mismatched/slow.
+    const ttsAbort = new AbortController()
+    const sayEngine = createSayEngine({
+      voice: () => current.tts.voice,
+      signal: ttsAbort.signal,
+      log: rpcLog,
+    })
+    const qwenEngine = createQwenEngine({
+      signal: ttsAbort.signal,
+      log: rpcLog,
+    })
+    const ttsService = createTtsService({
+      say: sayEngine,
+      qwen: qwenEngine,
+      rest: sharedRest,
+      findSentByNonce: async (channelId, nonce) => {
+        const rest = await sharedRest()
+        if (rest === undefined) return undefined
+        return findSentMessageByNonce(rest, channelId, nonce)
+      },
+      copy: () => copy,
+      log: rpcLog,
+      signal: ttsAbort.signal,
+    })
+    /**
+     * The live renderer's turn-end button factory: registers one opaque
+     * custom id carrying the sanitized, capped speech text (never the answer
+     * itself on the wire) and returns the single component row to attach.
+     */
+    const readAloudFor = (input: {
+      sessionId: string
+      threadId: string
+      text: string
+    }): { components: ReadonlyArray<unknown> } | undefined => {
+      if (!current.tts.enabled) return undefined
+      const plan = planTtsSpeechText(input.text, current.tts)
+      if (plan.text === '') return undefined
+      const customId = sharedRegistry.register({
+        kind: 'tts-read-aloud',
+        sessionId: input.sessionId,
+        threadId: input.threadId,
+        text: plan.text,
+        truncated: plan.truncated,
+        expiresAtMs: Date.now() + TTS_ANSWER_TTL_MS,
+      })
+      return {
+        components: [{
+          type: 1,
+          components: [{
+            type: 2,
+            style: 2,
+            label: copy.ttsReadAloudButton,
+            custom_id: customId,
+          }],
+        }],
+      }
     }
     const bindChannelKey = (guildId: string, channelId: string): string =>
       channelBindingKey({ applicationId: applicationIdRef.current, guildId, channelId })
@@ -1046,6 +1179,23 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       }, guidanceProbe ? createGuidanceProbeSink(diag) : undefined),
       log: rpcLog,
     }), 'dsh-discord channel guidance')
+
+    // ── Discord orchestrator guardrail (ISSUE-8 / #12): one more bound-only
+    // `systemPrompt.context` section (literal order 221, after the guidance
+    // context). Guidance-only by user decision: no `tools/pre-execute`
+    // listener, no matcher, no approval — the plugin blocks nothing. The same
+    // live-binding re-derivation and never-throw gate as the guidance module;
+    // the shipped guidance context/order/gates are untouched.
+    ctx.effect(() => registerDiscordGuardrail({
+      systemPrompt,
+      text: context => resolveDiscordGuardrail({
+        pluginEnabled: () => current.enabled,
+        settingEnabled: () => current.orchestratorGuardrail,
+        isDiscordBound: sessionId => boundSessionIdSet().has(sessionId),
+        log: rpcLog,
+      }, context),
+      log: rpcLog,
+    }), 'dsh-discord orchestrator guardrail')
 
     const postChannelNotice = async (channelId: string, content: string): Promise<void> => {
       const rest = await sharedRest()
@@ -1479,6 +1629,7 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
         return g === 'connected' ? 'connected' : g === 'connecting' ? 'connecting' : 'disconnected'
       },
       componentFollowUp,
+      ttsRequest: input => ttsService.deliver({ ...input, settings: current.tts }),
       disableControl: key => askWiring.disableControl(key),
       handleQuestionComponent: input => handleSelectInput(questionRoutingDeps, input),
       handleQuestionModal: input => handleModalSubmit(questionRoutingDeps, input),
@@ -1713,6 +1864,14 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       // 16.114: a binary-only attachment used to vanish with zero logs and
       // zero replies. Filenames come off the untrusted wire, so strip mention
       // syntax before echoing them into a channel.
+      voiceNotice: (request) => {
+        const content = request.kind === 'thread-only' ? copy.voiceThreadOnly : copy.voiceMultiple
+        void withRest((rest) => rest.request('POST', `/channels/${request.channelId}/messages`, {
+          content,
+          flags: DISCORD_SUPPRESS_NOTIFICATIONS_FLAG,
+          allowed_mentions: ALLOWED_MENTIONS_NONE,
+        })).catch((cause: unknown) => { rpcLog('discord_voice_notice_failed', { code: errorCode(cause) }) })
+      },
       attachmentNotice: (request) => {
         const names = request.filenames
           .map(name => name.replace(/[<>@]/g, '').slice(0, 80))
@@ -1870,6 +2029,25 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
           }
           return edited.outcome === 'completed' ? { outcome: 'completed' } : { outcome: 'failed' }
         },
+        // TTS turn-end attach (ISSUE-7): PATCH components only, so the
+        // delivered answer content and its silent flags are preserved.
+        attachComponents: async (request) => {
+          const rest = await sharedRest()
+          if (rest === undefined) return { outcome: 'failed' }
+          const patched = await rest.request(
+            'PATCH',
+            `/channels/${request.channelId}/messages/${request.messageId}`,
+            { components: request.components },
+          )
+          if (patched.outcome === 'rejected') {
+            rpcLog('discord_tts_attach_failed', {
+              channelId: request.channelId,
+              status: patched.status,
+              error: patched.error,
+            })
+          }
+          return patched.outcome === 'completed' ? { outcome: 'completed' } : { outcome: 'failed' }
+        },
         typing: async (channelId) => {
           const rest = await sharedRest()
           if (rest === undefined) return
@@ -1898,6 +2076,9 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       typingIntervalMs: current.typingIntervalMs,
       verbosity: current.defaultVerbosity,
       log: rpcLog,
+      // TTS is off by default: the dep is absent then, so the live path makes
+      // no call and the answer payloads stay byte-identical.
+      ...(current.tts.enabled ? { readAloud: input => readAloudFor(input) } : {}),
       interruptedMarker: () => copy.interruptedMarker,
       progressCopy: () => ({
         thinking: copy.progressThinking,
@@ -1955,6 +2136,9 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
     // The router's follow loops and re-arm timers survive nothing else's
     // teardown: without this, plugin removal leaves zombie subscriptions.
     ctx.effect(() => () => { hostEvents.dispose() }, 'dsh-discord host event router')
+    // TTS lifecycle (TTS-6): abort the composition signal so any in-flight
+    // `say`/ffmpeg child is SIGKILLed and no post-dispose upload happens.
+    ctx.effect(() => () => { ttsAbort.abort() }, 'dsh-discord tts lifecycle')
 
   })().catch((cause: unknown) => {
     diag('composition-failed', String(cause))

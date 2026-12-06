@@ -82,6 +82,17 @@ export interface NormalizedMessage {
    * only ever used to explain to the user why they were not delivered.
    */
   files: DiscordFileAttachment[]
+  /**
+   * DECLARED audio-attachment metadata (voice notes): supported audio types
+   * only, malformed entries skipped. No bytes cross this boundary; the voice
+   * pipeline downloads behind the allowlisted fetch boundary.
+   */
+  audio: DiscordAudioAttachment[]
+  /**
+   * Whether the wire declared the message as a voice message (`flags` bit
+   * 8192). Advisory only: classification is by media type, never the flag.
+   */
+  isVoiceMessage: boolean
 }
 
 /** One supported image attachment, as declared by the wire. */
@@ -100,6 +111,16 @@ export interface DiscordFileAttachment {
   contentType: string
   /** Whether the declared media type is safe to decode as UTF-8 text. */
   textCapable: boolean
+}
+
+/** One supported audio attachment (voice note), as declared by the wire. */
+export interface DiscordAudioAttachment {
+  url: string
+  filename: string
+  declaredSize: number
+  contentType: string
+  /** Wire `duration_secs` when Discord supplies it (voice messages do). */
+  durationSecs?: number
 }
 
 /** A validated guild interaction with its actor identity. */
@@ -185,6 +206,28 @@ const TEXT_CAPABLE_TYPES: ReadonlySet<string> = new Set([
   'application/toml',
 ])
 
+/**
+ * Audio media types the voice pipeline carries (ISSUE-6 / #10). Kept
+ * deliberately narrow: Discord voice notes are `audio/ogg` (Opus), with
+ * m4a uploads arriving as `audio/mp4`/`audio/x-m4a`.
+ */
+const SUPPORTED_AUDIO_TYPES: ReadonlySet<string> = new Set([
+  'audio/ogg',
+  'audio/opus',
+  'audio/mp4',
+])
+
+/** Explicit alias map for supported audio containers; no other widening. */
+const AUDIO_TYPE_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['audio/x-m4a', 'audio/mp4'],
+])
+
+/** Discord allows one voice attachment per message; the task path enforces it. */
+export const MAX_MESSAGE_AUDIO = 1
+
+/** Defensive bound on declared audio entries carried for refusal copy. */
+const MAX_AUDIO_ATTACHMENTS = 10
+
 /** Discord's per-message attachment cap; a defensive bound on untrusted input. */
 const MAX_MESSAGE_IMAGES = 10
 const MAX_MESSAGE_FILES = 10
@@ -198,6 +241,16 @@ export function normalizeMediaType(contentType: string): string {
 export function isTextCapableMediaType(contentType: string): boolean {
   const normalized = normalizeMediaType(contentType)
   return normalized.startsWith('text/') || TEXT_CAPABLE_TYPES.has(normalized)
+}
+
+/**
+ * Normalize one declared audio content type onto the supported set (aliases
+ * included), or `undefined` when the type is not carried as audio.
+ */
+export function normalizeAudioType(contentType: string): string | undefined {
+  const normalized = normalizeMediaType(contentType)
+  const aliased = AUDIO_TYPE_ALIASES.get(normalized) ?? normalized
+  return SUPPORTED_AUDIO_TYPES.has(aliased) ? aliased : undefined
 }
 
 /**
@@ -247,9 +300,56 @@ function extractFiles(payload: Record<string, unknown>): DiscordFileAttachment[]
     if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) continue
     if (typeof contentType !== 'string' || normalizeMediaType(contentType) === '') continue
     if (SUPPORTED_IMAGE_TYPES.has(normalizeMediaType(contentType))) continue
+    // Audio is a first-class voice carrier now (ISSUE-6 / #10): never list a
+    // voice note as an unsupported file.
+    if (normalizeAudioType(contentType) !== undefined) continue
     files.push({ url, filename, declaredSize: size, contentType, textCapable: isTextCapableMediaType(contentType) })
   }
   return files
+}
+
+/**
+ * Narrow untrusted `attachments` onto declared AUDIO metadata (voice notes).
+ * Mirrors `extractImages`: malformed entries are skipped, never reject the
+ * message; the list is bounded but carries every supported audio entry so the
+ * routing layer can say "one at a time" rather than silently dropping one.
+ */
+function extractAudio(payload: Record<string, unknown>): DiscordAudioAttachment[] {
+  const raw = payload['attachments']
+  if (!Array.isArray(raw)) return []
+  const audio: DiscordAudioAttachment[] = []
+  for (const entry of raw) {
+    if (audio.length >= MAX_AUDIO_ATTACHMENTS) break
+    if (!isRecord(entry)) continue
+    const url = entry['url']
+    const filename = entry['filename']
+    const size = entry['size']
+    const contentType = entry['content_type']
+    if (typeof url !== 'string' || url === '') continue
+    if (typeof filename !== 'string' || filename === '') continue
+    if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) continue
+    if (typeof contentType !== 'string') continue
+    const normalized = normalizeAudioType(contentType)
+    if (normalized === undefined) continue
+    const rawDuration = entry['duration_secs']
+    const durationSecs = typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration >= 0
+      ? rawDuration
+      : undefined
+    audio.push({
+      url,
+      filename,
+      declaredSize: size,
+      contentType: normalized,
+      ...(durationSecs === undefined ? {} : { durationSecs }),
+    })
+  }
+  return audio
+}
+
+/** Whether the wire declared this message as a voice message (advisory). */
+function isVoiceMessageFlag(payload: Record<string, unknown>): boolean {
+  const flags = payload['flags']
+  return typeof flags === 'number' && (flags & 8192) !== 0
 }
 
 function parseMessage(payload: Record<string, unknown>, selfUserId: DiscordSnowflake): IngestResult {
@@ -319,6 +419,8 @@ function parseMessage(payload: Record<string, unknown>, selfUserId: DiscordSnowf
       repliedToId,
       images: extractImages(payload),
       files: extractFiles(payload),
+      audio: extractAudio(payload),
+      isVoiceMessage: isVoiceMessageFlag(payload),
     },
   }
 }

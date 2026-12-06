@@ -98,6 +98,25 @@ const en = {
 
   interruptedMarker: '*(interrupted)*',
 
+  // ── on-demand read-aloud (ISSUE-7, default off) ──────────────────────
+  ttsReadAloudButton: '🔊 Read aloud',
+  ttsSynthesizing: '🔊 Generating the read-aloud audio…',
+  ttsNotAllowed: '⚠️ You are not allowed to read answers aloud in this channel.',
+  ttsAlreadyGenerating: '⏳ The read-aloud audio for this answer is already being generated.',
+  ttsAlreadyDone: '💡 This answer has already been read aloud.',
+  ttsCaption: '🔊 Read aloud',
+  ttsAttachmentDescription: 'Read-aloud audio of the answer',
+  ttsTruncated: (capChars: number) => `(read aloud covers the first ${String(capChars)} characters)`,
+  ttsVoiceUnavailable: (voice: string) =>
+    `⚠️ The configured voice "${voice}" is missing or does not render on this Mac, so the system default voice is used. Download voices in System Settings → Accessibility → Spoken Content → System Voice → Manage Voices.`,
+  ttsQwenFallback:
+    '💡 The Qwen voice tier is not available right now (server down, slow, not serving the expected model, or unusable audio); the system voice read the answer instead.',
+  ttsUnavailable:
+    '⚠️ Audio is unavailable on this Mac (say/ffmpeg not found); the text answer is unaffected.',
+  ttsFailed: '⚠️ Could not generate the read-aloud audio; the text answer is unaffected.',
+  ttsUploadUnconfirmed:
+    '⚠️ The audio upload could not be confirmed — check the thread. It will not be resent.',
+
   // ── terminal notifications (ISSUE-4, default on) ─────────────────────
   notifyTurnCompleted: '✅ This turn has finished — open the thread for the answer.',
   notifyTurnFailed: (reason: string) => `⚠️ This turn failed: ${reason}`,
@@ -210,6 +229,25 @@ const en = {
   turnFailed: (reason: string) => `⚠️ This turn failed: ${reason}`,
   pickerOpened: (threadId: string) => `💡 Opened the conversation picker in <#${threadId}>.`,
   pickerNeedsBoundChannel: '⚠️ /session pick must run in a server channel.',
+
+  // ── Discord voice-note transcription (ISSUE-6 / #10, default on) ─────
+  voiceTranscribing: '🎙️ Transcribing voice note…',
+  voicePreparing: '🎙️ Preparing the local voice model…',
+  voiceHeard: (quote: string) => `🎙️ Heard: “${quote}”`,
+  voiceThreadOnly:
+    '🎙️ Voice notes only work in a conversation thread — send it in the thread, or type your message here.',
+  voiceMultiple: '🎙️ One voice note at a time — send them separately (the rest of your message was processed).',
+  voiceTooLarge: '⚠️ That voice note is too large to transcribe (max 4 MiB). Send a shorter note or type instead.',
+  voiceTooLong: '⚠️ That voice note is too long to transcribe (max 120 seconds). Send a shorter note or type instead.',
+  voiceUnsupportedCodec: '⚠️ That audio format is not supported (voice notes and m4a only). Send a voice note or type instead.',
+  voiceDecodeUnavailable: '⚠️ Voice transcription is unavailable: the local audio decoder (ffmpeg) is missing. Send text instead.',
+  voiceDownloadFailed: '⚠️ Could not download that voice note. Try again, or type your message instead.',
+  voiceUnavailable:
+    '⚠️ Voice transcription is unavailable right now (the local model is missing, preparing, or failed). Send text instead, or check DSH voice settings.',
+  voiceEmpty: '🎙️ I did not catch any speech in that note. Try speaking again or type your message.',
+  voiceDisabled:
+    '🎙️ Voice input is turned off for this adapter. Send a typed message, or set `voiceInput.enabled: true` in the profile patch.',
+  voiceFailed: '⚠️ Voice transcription failed. Try again, or type your message instead.',
 
   // ── approval / question cards ────────────────────────────────────────
   approvalRequired: (label: string) => `Approval required — ${label}`,

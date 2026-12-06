@@ -6,7 +6,7 @@
  * Frames for unknown sessions are dropped; queue snapshots are cached.
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { createCopy } from '../src/i18n.js'
 import { planTerminalNotification } from '../src/features/terminal-notify.js'
@@ -125,6 +125,10 @@ async function drive(frames: LiveFrame[], options: {
   }) => ReturnType<typeof planTerminalNotification>
   /** Existing silent failure-line copy (today's behavior when notify is off). */
   turnErrorCopy?: () => (reason: string) => string
+  /** TTS read-aloud factory (ISSUE-7); undefined = TTS off. */
+  readAloud?: (input: { sessionId: string; threadId: string; text: string }) => { components: ReadonlyArray<unknown> } | undefined
+  /** Poll until true (bounded) before disposing; for detached attach work. */
+  waitFor?: () => boolean
 }): Promise<Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete' | 'notify'; channelId: string; messageId?: string; content?: string; flags?: number; allowedMentions?: { parse: string[] } }>> {
   const { delivery, calls } = options.delivery !== undefined
     ? { delivery: options.delivery, calls: [] }
@@ -156,8 +160,15 @@ async function drive(frames: LiveFrame[], options: {
     ...(options.deliverPresented === undefined ? {} : { deliverPresented: options.deliverPresented }),
     ...(options.terminalNotify === undefined ? {} : { terminalNotify: options.terminalNotify }),
     ...(options.turnErrorCopy === undefined ? {} : { turnErrorCopy: options.turnErrorCopy }),
+    ...(options.readAloud === undefined ? {} : { readAloud: options.readAloud }),
   })
   await gate
+  if (options.waitFor !== undefined) {
+    const deadline = Date.now() + 2_000
+    while (!options.waitFor() && Date.now() < deadline) {
+      await new Promise(resolve => { setTimeout(resolve, 10) })
+    }
+  }
   await new Promise(resolve => { setTimeout(resolve, 10) })
   live.dispose()
   return calls
@@ -1296,5 +1307,254 @@ describe('terminal notifications (ISSUE-4)', () => {
     // The silent send carries no mention/parse relaxation at this layer.
     expect(failureLines[0]?.flags).toBeUndefined()
     expect(failureLines[0]?.allowedMentions).toBeUndefined()
+  })
+})
+
+describe('read-aloud turn-end attach (ISSUE-7)', () => {
+  const COMPONENTS = [{ type: 1, components: [{ type: 2, style: 2, label: '🔊 Read aloud', custom_id: 'dc:tts' }] }]
+
+  interface TrackedCall {
+    kind: 'send' | 'edit' | 'delete' | 'attach' | 'typing' | 'rename'
+    messageId?: string
+    content?: string
+    components?: ReadonlyArray<unknown>
+    /** Whether the raw request carried a components field at all. */
+    hadComponentsField: boolean
+  }
+
+  /** A delivery fake that also records the turn-end components attach. */
+  function trackingDelivery(options: { delayedSendMs?: number } = {}) {
+    const calls: TrackedCall[] = []
+    let counter = 0
+    const send = (request: { channelId: string; content: string }): Promise<
+      { outcome: 'completed'; messageId: string }
+    > => {
+      counter += 1
+      const messageId = `dm-${String(counter)}`
+      calls.push({
+        kind: 'send',
+        content: request.content,
+        messageId,
+        hadComponentsField: Object.prototype.hasOwnProperty.call(request, 'components'),
+      })
+      if (options.delayedSendMs !== undefined) {
+        return new Promise(resolve => {
+          setTimeout(() => { resolve({ outcome: 'completed', messageId }) }, options.delayedSendMs)
+        })
+      }
+      return Promise.resolve({ outcome: 'completed', messageId })
+    }
+    const delivery: LiveDeliveryPort = {
+      send,
+      edit: (request) => {
+        calls.push({
+          kind: 'edit',
+          messageId: request.messageId,
+          content: request.content,
+          hadComponentsField: Object.prototype.hasOwnProperty.call(request, 'components'),
+        })
+        return Promise.resolve({ outcome: 'completed' })
+      },
+      typing: () => Promise.resolve(),
+      renameThread: () => Promise.resolve({ outcome: 'completed' }),
+      delete: (request) => {
+        calls.push({ kind: 'delete', messageId: request.messageId, hadComponentsField: false })
+        return Promise.resolve({ outcome: 'completed' })
+      },
+      attachComponents: (request) => {
+        calls.push({
+          kind: 'attach',
+          messageId: request.messageId,
+          components: request.components,
+          hadComponentsField: true,
+        })
+        return Promise.resolve({ outcome: 'completed' })
+      },
+    }
+    return { delivery, calls }
+  }
+
+  function liveEvent(type: string, data: Record<string, unknown>): LiveFrame {
+    return { type: 'session/event', sessionId: 'sess-1', event: { type, data }, carrier: 'live' }
+  }
+
+  const assistantMessage = (step: number, text: string, interrupted = false): LiveFrame =>
+    liveEvent('assistant/message', {
+      turn: 1,
+      step,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+      ...(interrupted ? { interrupted: true } : {}),
+    })
+
+  const attachCalls = (calls: TrackedCall[]): TrackedCall[] => calls.filter(call => call.kind === 'attach')
+
+  it('calls readAloud exactly once with the final answer text and forwards the components to delivery', async () => {
+    const { delivery, calls } = trackingDelivery()
+    const readAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, 'Hello world'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery,
+      readAloud,
+      waitFor: () => attachCalls(calls).length > 0,
+    })
+
+    expect(readAloud).toHaveBeenCalledTimes(1)
+    expect(readAloud).toHaveBeenCalledWith({ sessionId: 'sess-1', threadId: 'thread-1', text: 'Hello world' })
+    const attaches = attachCalls(calls)
+    expect(attaches).toHaveLength(1)
+    expect(attaches[0]?.messageId).toBe(calls.find(call => call.kind === 'send')?.messageId)
+    expect(attaches[0]?.components).toEqual(COMPONENTS)
+    // The answer payloads themselves never carry components.
+    expect(calls.filter(call => call.kind === 'send' || call.kind === 'edit')
+      .every(call => !call.hadComponentsField)).toBe(true)
+  })
+
+  it('attaches exactly one button on the last step\'s last message of a two-step turn', async () => {
+    const { delivery, calls } = trackingDelivery()
+    const readAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      liveEvent('step/start', { turn: 1, step: 1 }),
+      assistantMessage(1, 'step one answer'),
+      liveEvent('step/start', { turn: 1, step: 2 }),
+      assistantMessage(2, 'step two answer'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery,
+      readAloud,
+      waitFor: () => attachCalls(calls).length > 0,
+    })
+
+    expect(readAloud).toHaveBeenCalledTimes(1)
+    expect(readAloud).toHaveBeenCalledWith({ sessionId: 'sess-1', threadId: 'thread-1', text: 'step two answer' })
+    const sends = calls.filter(call => call.kind === 'send')
+    // One head per step; the button rides the last step's message only.
+    expect(sends).toHaveLength(2)
+    expect(attachCalls(calls)).toHaveLength(1)
+    expect(attachCalls(calls)[0]?.messageId).toBe(sends[1]?.messageId)
+  })
+
+  it('attaches to the last continuation of a multi-message answer, never its head', async () => {
+    const { delivery, calls } = trackingDelivery()
+    const readAloud = vi.fn(() => ({ components: COMPONENTS }))
+    const longText = 'x'.repeat(2_500)
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, longText),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery,
+      readAloud,
+      waitFor: () => attachCalls(calls).length > 0,
+    })
+
+    const sends = calls.filter(call => call.kind === 'send')
+    expect(sends.length).toBeGreaterThanOrEqual(2)
+    const attaches = attachCalls(calls)
+    expect(attaches).toHaveLength(1)
+    expect(attaches[0]?.messageId).toBe(sends.at(-1)?.messageId)
+    expect(attaches[0]?.messageId).not.toBe(sends[0]?.messageId)
+  })
+
+  it('still attaches when the answer send resolves AFTER turn/end was processed (delayed delivery)', async () => {
+    const { delivery, calls } = trackingDelivery({ delayedSendMs: 60 })
+    const readAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, 'Delayed answer'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery,
+      readAloud,
+      waitFor: () => attachCalls(calls).length > 0,
+    })
+
+    const sends = calls.filter(call => call.kind === 'send')
+    const attaches = attachCalls(calls)
+    // turn/end awaited the stored finalize promise: no missing or stale id.
+    expect(attaches).toHaveLength(1)
+    expect(attaches[0]?.messageId).toBe(sends[0]?.messageId)
+    expect(readAloud).toHaveBeenCalledTimes(1)
+  })
+
+  it('attaches nothing on a failed turn or when the finalize delivered nothing, and passes marker-free text', async () => {
+    // Failed turn: no button.
+    const failed = trackingDelivery()
+    const failedReadAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, 'doomed answer'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'error' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery: failed.delivery,
+      readAloud: failedReadAloud,
+      waitFor: () => failed.calls.some(call => call.kind === 'send'),
+    })
+    expect(failedReadAloud).not.toHaveBeenCalled()
+    expect(attachCalls(failed.calls)).toHaveLength(0)
+
+    // A finalize failure (head edit failed) leaves no delivered id.
+    const broken = trackingDelivery()
+    broken.delivery.edit = () => Promise.resolve({ outcome: 'failed' })
+    const brokenReadAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      liveEvent('step/start', { turn: 1, step: 1 }),
+      liveEvent('assistant/chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'partial' } }),
+      assistantMessage(1, 'partial'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery: broken.delivery,
+      readAloud: brokenReadAloud,
+      waitFor: () => broken.calls.some(call => call.kind === 'edit' || call.kind === 'send'),
+    })
+    expect(brokenReadAloud).not.toHaveBeenCalled()
+    expect(attachCalls(broken.calls)).toHaveLength(0)
+
+    // Interrupted answer: speech text never carries the marker.
+    const interrupted = trackingDelivery()
+    const interruptedReadAloud = vi.fn(() => ({ components: COMPONENTS }))
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, 'Partial answer', true),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery: interrupted.delivery,
+      readAloud: interruptedReadAloud,
+      waitFor: () => attachCalls(interrupted.calls).length > 0,
+    })
+    expect(interruptedReadAloud).toHaveBeenCalledTimes(1)
+    const spoken = (interruptedReadAloud.mock.calls[0] as unknown as [{ text: string }])[0].text
+    expect(spoken).toBe('Partial answer')
+    expect(spoken).not.toContain('interrupted')
+    // The visible answer keeps its marker unchanged.
+    const visible = interrupted.calls.filter(call => call.kind === 'edit' || call.kind === 'send').at(-1)
+    expect(visible?.content).toContain('*(interrupted)*')
+  })
+
+  it('sends no components and no read-aloud call when tts is disabled (dep absent)', async () => {
+    const { delivery, calls } = trackingDelivery()
+    await drive([
+      liveEvent('turn/start', { turn: 1 }),
+      assistantMessage(1, 'plain answer'),
+      liveEvent('turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ], {
+      threadForSession: () => 'thread-1',
+      delivery,
+      waitFor: () => calls.some(call => call.kind === 'send'),
+    })
+    expect(attachCalls(calls)).toHaveLength(0)
+    expect(calls.filter(call => call.kind === 'send' || call.kind === 'edit')
+      .every(call => !call.hadComponentsField)).toBe(true)
   })
 })

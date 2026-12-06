@@ -11,6 +11,8 @@
 
 import { startGateway, type GatewayDispatch, type GatewayHandle, type GatewaySocketFactory } from './gateway/gateway.js'
 import { createAuthorizedIngress } from './policy/guard.js'
+import { MAX_MESSAGE_AUDIO } from './gateway/inbound.js'
+import { errorCode } from './dsh/error-code.js'
 import type { AccessDecision, PolicyTable } from './policy/authorization.js'
 import type { NormalizedInboundEvent } from './gateway/ingress.js'
 import { planUnboundMention } from './features/unbound-mention.js'
@@ -62,6 +64,14 @@ export interface SessionMainlinePort {
     images: ReadonlyArray<{ url: string; filename: string; declaredSize: number; contentType: string }>
     /** Declared text-file attachments (16.114); serialized into text parts. */
     files: ReadonlyArray<{ url: string; filename: string; declaredSize: number; contentType: string }>
+    /** Declared voice-note audio (ISSUE-6 / #10); omitted for text-only messages. */
+    voice?: ReadonlyArray<{
+      url: string
+      filename: string
+      declaredSize: number
+      contentType: string
+      durationSecs?: number
+    }>
   }): Promise<
     | { outcome: 'queued' }
     | { outcome: 'already-submitted' }
@@ -70,6 +80,8 @@ export interface SessionMainlinePort {
     | { outcome: 'unknown' }
     | { outcome: 'image-failed'; reason: string }
     | { outcome: 'file-failed'; reason: string }
+    | { outcome: 'voice-failed'; reason: string }
+    | { outcome: 'voice-unavailable'; reason: string }
   >
 }
 
@@ -160,6 +172,16 @@ export interface CompositionDeps {
     filenames: ReadonlyArray<string>
   }) => void | Promise<void>
   /**
+   * Fork addition (ISSUE-6 / #10): one silent line for an audio attachment
+   * that cannot be transcribed where it landed — a voice note in a
+   * non-thread message (`thread-only`) or several audio attachments on one
+   * message (`multiple`). Text/images/files on the same message still run.
+   */
+  voiceNotice?: (request: {
+    channelId: string
+    kind: 'thread-only' | 'multiple'
+  }) => void | Promise<void>
+  /**
    * Runs once per successful Gateway handshake: `READY` (fresh identify) and
    * `RESUMED` (resume handshake — connection truth just like READY). The sweep
    * is idempotent in effect (retire only on verified absence; `track` is
@@ -207,7 +229,10 @@ export function routeEvent(deps: CompositionDeps, event: NormalizedInboundEvent,
       .filter(file => file.textCapable)
       .map(({ url, filename, declaredSize, contentType }) => ({ url, filename, declaredSize, contentType }))
     const unsupported = event.files.filter(file => !file.textCapable)
-    const hasTask = prompt !== '' || images.length > 0 || files.length > 0
+    // Voice notes are a fourth task carrier (ISSUE-6 / #10): classified by
+    // media type at the ingress boundary, never listed as unsupported files.
+    const audio = event.audio
+    const hasTask = prompt !== '' || images.length > 0 || files.length > 0 || audio.length > 0
 
     // An attachment we cannot carry is never allowed to disappear silently.
     // This runs whether or not the rest of the message forms a task, so a
@@ -225,6 +250,20 @@ export function routeEvent(deps: CompositionDeps, event: NormalizedInboundEvent,
     const sessionId = deps.bindings.sessionForThread(event.guildId, event.channelId)
     if (sessionId !== undefined) {
       if (!hasTask) return
+      // One voice note per message: anything beyond the first is refused with
+      // one line and never transcribed; the rest of the message still runs.
+      const voice = audio.length > MAX_MESSAGE_AUDIO ? [] : audio.map(({ url, filename, declaredSize, contentType, durationSecs }) => ({
+        url,
+        filename,
+        declaredSize,
+        contentType,
+        ...(durationSecs === undefined ? {} : { durationSecs }),
+      }))
+      if (audio.length > MAX_MESSAGE_AUDIO) {
+        void Promise.resolve(deps.voiceNotice?.({ channelId: event.channelId, kind: 'multiple' })).catch((cause: unknown) => {
+          deps.logger?.warn('discord_voice_notice_failed', { code: errorCode(cause) })
+        })
+      }
       const request = {
         applicationId: deps.applicationId(),
         guildId: event.guildId,
@@ -234,10 +273,14 @@ export function routeEvent(deps: CompositionDeps, event: NormalizedInboundEvent,
         prompt,
         images,
         files,
+        ...(voice.length === 0 ? {} : { voice }),
       }
       void deps.mainline.continueInThread(request)
         .then((result) => {
-          if (result.outcome === 'rejected' || result.outcome === 'unknown' || result.outcome === 'image-failed' || result.outcome === 'file-failed') {
+          if (result.outcome === 'rejected' || result.outcome === 'unknown' || result.outcome === 'image-failed'
+            || result.outcome === 'file-failed' || result.outcome === 'voice-failed' || result.outcome === 'voice-unavailable') {
+            // Voice outcomes already own their single visible line (the
+            // pipeline acks/edits it); only the record is added here.
             deps.logger?.warn('discord_continuation_not_queued', { ...result, messageId: event.messageId })
           }
         })
@@ -250,6 +293,13 @@ export function routeEvent(deps: CompositionDeps, event: NormalizedInboundEvent,
     // Mention-gated prompt flow: bindings decide admit vs ignore.
     const workspaceId = deps.bindings.workspaceForChannel(event.guildId, event.channelId)
     if (!event.mentionedBot) return
+    // A voice note can only be transcribed inside a conversation thread. This
+    // is informational: text/images/files on the same message still proceed.
+    if (audio.length > 0) {
+      void Promise.resolve(deps.voiceNotice?.({ channelId: event.channelId, kind: 'thread-only' })).catch((cause: unknown) => {
+        deps.logger?.warn('discord_voice_notice_failed', { code: errorCode(cause) })
+      })
+    }
     if (workspaceId === undefined) {
       // Fork addition: the mention opens the conversation picker thread.
       // Without that seam the legacy public bind affordance answers (the

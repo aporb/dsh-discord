@@ -11,6 +11,7 @@
 import type { createThreadCreationFlow, ThreadCreationResult } from './thread-creation.js'
 import type { createSessionCreationFlow, SessionCreationResult } from './session-creation.js'
 import type { createPromptSubmissionFlow, PromptRequestImage, PromptSubmissionResult } from './prompt-submission.js'
+import type { MainlineVoiceCollector } from './voice-notes.js'
 import type { TurnTracker } from './turn-ownership.js'
 import { hashPayload } from '../state/intents.js'
 import { safeTitle } from '../policy/disclosure.js'
@@ -29,6 +30,15 @@ export interface MainlineWireFile {
   filename: string
   declaredSize: number
   contentType: string
+}
+
+/** Declared audio metadata (voice note) as carried on the normalized message. */
+export interface MainlineWireAudio {
+  url: string
+  filename: string
+  declaredSize: number
+  contentType: string
+  durationSecs?: number
 }
 
 /** One collected image, ready for submission. */
@@ -70,6 +80,8 @@ export interface SessionMainlineDeps {
   turns: TurnTracker
   images: MainlineImageCollector
   files: MainlineFileCollector
+  /** Voice-note pipeline (ISSUE-6 / #10); absent only in text-only fakes. */
+  voice?: MainlineVoiceCollector | undefined
 }
 
 export type MentionMainlineResult =
@@ -106,6 +118,8 @@ export type ContinuationMainlineResult =
   | { outcome: 'unknown' }
   | { outcome: 'image-failed'; reason: string }
   | { outcome: 'file-failed'; reason: string }
+  | { outcome: 'voice-failed'; reason: string }
+  | { outcome: 'voice-unavailable'; reason: string }
 
 export interface ContinuationMainlineRequest {
   applicationId: string
@@ -118,6 +132,8 @@ export interface ContinuationMainlineRequest {
   images?: ReadonlyArray<MainlineWireImage>
   /** Declared text-file attachments (16.114); omitted when none. */
   files?: ReadonlyArray<MainlineWireFile>
+  /** Declared voice-note audio (ISSUE-6 / #10); omitted for text-only messages. */
+  voice?: ReadonlyArray<MainlineWireAudio>
 }
 
 /**
@@ -181,10 +197,39 @@ async function collectRequestImages(
   return collected
 }
 
+/** Collect a voice note through the pipeline; never submits anything itself. */
+async function collectRequestVoice(
+  deps: SessionMainlineDeps,
+  request: ContinuationMainlineRequest,
+  threadId: string,
+): Promise<
+  | { outcome: 'collected'; prompt: string }
+  | { outcome: 'voice-failed'; reason: string }
+  | { outcome: 'voice-unavailable'; reason: string }
+  | { outcome: 'duplicate' }
+> {
+  const audio = request.voice ?? []
+  if (audio.length === 0) return { outcome: 'collected', prompt: request.prompt }
+  const collector = deps.voice
+  if (collector === undefined) return { outcome: 'voice-unavailable', reason: 'service-absent' }
+  const collected = await collector.collect({
+    messageId: request.messageId,
+    threadId,
+    audio,
+    text: request.prompt,
+  })
+  if (collected.outcome === 'duplicate') return { outcome: 'duplicate' }
+  if (collected.outcome === 'voice-failed') return { outcome: 'voice-failed', reason: collected.reason }
+  if (collected.outcome === 'voice-unavailable') return { outcome: 'voice-unavailable', reason: collected.reason }
+  return { outcome: 'collected', prompt: collected.prompt }
+}
+
 export function createSessionMainline(deps: SessionMainlineDeps): {
   admitMention(request: MentionMainlineRequest): Promise<MentionMainlineResult>
   continueInThread(request: ContinuationMainlineRequest): Promise<ContinuationMainlineResult>
 } {
+  /** One FIFO chain per thread id (all content types); entries self-clean. */
+  const continuations = new Map<string, Promise<void>>()
   return {
     async admitMention(request) {
       const declaredImages = request.images ?? []
@@ -259,23 +304,45 @@ export function createSessionMainline(deps: SessionMainlineDeps): {
     },
 
     async continueInThread(request) {
-      const images = await collectRequestImages(deps, request.images ?? [])
-      if (images.outcome !== 'collected') return images
-      const files = await collectRequestFiles(deps, request.files ?? [])
-      if (files.outcome !== 'collected') return files
+      // Per-thread FIFO (STT-2): EVERY continuation — text, image/file, voice
+      // — traverses one chain per thread id, so a slow voice transcription can
+      // never let a later text message overtake the earlier turn. The entry is
+      // deleted on settle (self-cleaning); a throwing task does not break the
+      // chain for the messages behind it.
+      const threadId = request.threadId
+      const previous = continuations.get(threadId) ?? Promise.resolve()
+      const run = async (): Promise<ContinuationMainlineResult> => {
+        const images = await collectRequestImages(deps, request.images ?? [])
+        if (images.outcome !== 'collected') return images
+        const files = await collectRequestFiles(deps, request.files ?? [])
+        if (files.outcome !== 'collected') return files
+        const voice = await collectRequestVoice(deps, request, threadId)
+        if (voice.outcome === 'duplicate') return { outcome: 'already-submitted' }
+        if (voice.outcome === 'voice-failed') return voice
+        if (voice.outcome === 'voice-unavailable') return voice
 
-      const requestId = requestIdFor(request.messageId)
-      const submitted = await deps.prompts.submitOnce({
-        requestId,
-        sessionId: request.sessionId,
-        prompt: request.prompt,
-        ...(images.images.length > 0 ? { images: images.images } : {}),
-        ...(files.texts.length > 0 ? { textParts: files.texts } : {}),
-      })
-      if (submitted.outcome === 'accepted') {
-        ownTurn(deps, { sessionId: request.sessionId, requestId, threadId: request.threadId })
+        const requestId = requestIdFor(request.messageId)
+        const submitted = await deps.prompts.submitOnce({
+          requestId,
+          sessionId: request.sessionId,
+          prompt: voice.prompt,
+          ...(images.images.length > 0 ? { images: images.images } : {}),
+          ...(files.texts.length > 0 ? { textParts: files.texts } : {}),
+        })
+        if (submitted.outcome === 'accepted') {
+          ownTurn(deps, { sessionId: request.sessionId, requestId, threadId })
+        }
+        return mapSubmission(submitted)
       }
-      return mapSubmission(submitted)
+      const result = previous.then(run, run)
+      const marker = result.then(() => undefined, () => undefined)
+      continuations.set(threadId, marker)
+      // Compare-and-delete: a continuation appended at settle time is not
+      // orphaned by this cleanup (it replaced the map entry).
+      void marker.then(() => {
+        if (continuations.get(threadId) === marker) continuations.delete(threadId)
+      })
+      return result
     },
   }
 }

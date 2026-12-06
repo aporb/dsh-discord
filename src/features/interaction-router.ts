@@ -34,6 +34,8 @@ import type { ChannelBinding } from '../state/records.js'
 import type { NormalizedInteraction } from '../gateway/inbound.js'
 import type { CopyTable } from '../i18n.js'
 import { resolveChoiceIndex, sessionChoices, type PickerSessionRow } from './session-picker.js'
+import type { TtsDeliverOutcome } from './tts.js'
+import { errorCode } from '../dsh/error-code.js'
 
 /** The DSH faces the control commands submit through (host-face-backed). */
 export interface InteractionDshFace {
@@ -154,6 +156,16 @@ export interface InteractionRouterDeps {
    * deployments flip this so any authorized member can switch (16.42).
    */
   modelSelectOperatorOnly: () => boolean
+  /**
+   * Read-aloud request (ISSUE-7): synthesizes and uploads the audio for one
+   * registered final-answer button. Undefined in rigs without TTS wiring —
+   * those answer the click with the expired-control line instead.
+   */
+  ttsRequest?: (input: {
+    threadId: string
+    answerMessageId: string
+    text: string
+  }) => Promise<TtsDeliverOutcome>
   /**
    * Whether /permission set stays Host-operator-only (default true — the
    * danger-full-access preset strips sandbox AND approval; 16.60).
@@ -1193,6 +1205,122 @@ export function createInteractionRouter(deps: InteractionRouterDeps): {
     }
   }
 
+  /**
+   * Read-aloud click (ISSUE-7): deferred ack, one visible "synthesizing"
+   * ephemeral, then the at-most-once TTS service. Success deletes the
+   * ephemeral (the silent audio attachment is the result); every other
+   * outcome edits it to the mapped one-liner. A stale custom id keeps the
+   * expired-control path, and authorization is the same click policy as the
+   * other controls — a denied click never reaches synthesis.
+   */
+  async function routeTtsComponent(event: RouterEvent, interactionToken: string): Promise<void> {
+    const rest = await deps.rest()
+    if (rest === undefined) { deps.log('discord_ack_failed', 'missing-token'); return }
+    const ttsRequest = deps.ttsRequest
+    if (ttsRequest === undefined) {
+      // Older rigs without the TTS seam answer like any expired control.
+      const acked = await rest.request('POST', `/interactions/${event.interactionId}/${interactionToken}/callback`, { type: 6 })
+      if (acked.outcome !== 'completed') { deps.log('discord_ack_failed', acked.outcome); return }
+      await deps.componentFollowUp(event.interactionId, interactionToken, deps.copy.expiredControl).catch(() => {})
+      return
+    }
+    const customId = event.data['custom_id']
+    if (typeof customId !== 'string') return
+    const resolved = deps.registry.resolve(customId, Date.now())
+    const context = resolved.found ? resolved.context : undefined
+    if (context?.['kind'] !== 'tts-read-aloud') return
+    // Deferred ack BEFORE any synthesis work (Discord's 3 s deadline).
+    const acked = await rest.request('POST', `/interactions/${event.interactionId}/${interactionToken}/callback`, { type: 6 })
+    if (acked.outcome !== 'completed') { deps.log('discord_ack_failed', acked.outcome); return }
+    const decision = authorize(event)
+    if (!decision.allowed) {
+      await deps.componentFollowUp(event.interactionId, interactionToken, deps.copy.ttsNotAllowed).catch(() => {})
+      return
+    }
+    const text = context['text']
+    const truncated = context['truncated']
+    const answerMessageId = event.componentMessageId
+    if (
+      typeof text !== 'string' || text === ''
+      || typeof truncated !== 'boolean'
+      || answerMessageId === undefined
+    ) {
+      // A button whose parent message is unreadable cannot be keyed
+      // at-most-once: answer with the one actionable line, never synthesize.
+      await deps.componentFollowUp(event.interactionId, interactionToken, deps.copy.ttsFailed).catch(() => {})
+      return
+    }
+    const threadId = typeof context['threadId'] === 'string' ? context['threadId'] : event.channelId
+    let ephemeralId: string | undefined
+    const posted = await rest.request<{ id?: string } | undefined>(
+      'POST',
+      `/webhooks/${deps.applicationId()}/${interactionToken}`,
+      { content: deps.copy.ttsSynthesizing, flags: OUTBOUND_EPHEMERAL_FLAGS },
+    )
+    if (posted.outcome === 'completed' && typeof posted.body?.id === 'string') {
+      ephemeralId = posted.body.id
+    } else {
+      deps.log(
+        'discord_followup_failed',
+        posted.outcome === 'completed'
+          ? 'missing-id'
+          : posted.outcome === 'rejected' ? `HTTP ${String(posted.status)}` : posted.reason,
+      )
+    }
+    let outcome: TtsDeliverOutcome
+    try {
+      outcome = await ttsRequest({ threadId, answerMessageId, text })
+    } catch (cause) {
+      deps.warn('discord_tts_request_threw', errorCode(cause))
+      outcome = { outcome: 'failed' }
+    }
+    deps.log('discord_tts_click', { outcome: outcome.outcome, threadId })
+    const followUp = async (content: string): Promise<void> => {
+      if (ephemeralId === undefined) {
+        await deps.componentFollowUp(event.interactionId, interactionToken, content).catch(() => {})
+        return
+      }
+      const patched = await rest.request(
+        'PATCH',
+        `/webhooks/${deps.applicationId()}/${interactionToken}/messages/${ephemeralId}`,
+        { content },
+      )
+      if (patched.outcome !== 'completed') {
+        // Leave the synthesizing line: never a second ephemeral.
+        deps.log(
+          'discord_followup_failed',
+          patched.outcome === 'rejected' ? `HTTP ${String(patched.status)}` : patched.reason,
+        )
+      }
+    }
+    if (outcome.outcome === 'delivered') {
+      if (ephemeralId === undefined) return
+      const deleted = await rest.request(
+        'DELETE',
+        `/webhooks/${deps.applicationId()}/${interactionToken}/messages/${ephemeralId}`,
+      )
+      if (deleted.outcome !== 'completed') {
+        deps.log(
+          'discord_followup_failed',
+          deleted.outcome === 'rejected' ? `HTTP ${String(deleted.status)}` : 'delete-failed',
+        )
+      }
+      return
+    }
+    const content = outcome.outcome === 'in-flight'
+      ? deps.copy.ttsAlreadyGenerating
+      : outcome.outcome === 'already-delivered'
+        ? deps.copy.ttsAlreadyDone
+        : outcome.outcome === 'unconfirmed'
+          ? deps.copy.ttsUploadUnconfirmed
+          : outcome.outcome === 'unavailable'
+            ? deps.copy.ttsUnavailable
+            : outcome.outcome === 'disabled'
+              ? deps.copy.expiredControl
+              : deps.copy.ttsFailed
+    await followUp(content)
+  }
+
   async function settleQuestionInteraction(
     event: RouterEvent,
     interactionToken: string,
@@ -1499,6 +1627,10 @@ export function createInteractionRouter(deps: InteractionRouterDeps): {
       }
       if (bindContext?.['kind'] === 'session-picker') {
         await routeSessionPickerComponent(event, interactionToken)
+        return
+      }
+      if (bindContext?.['kind'] === 'tts-read-aloud') {
+        await routeTtsComponent(event, interactionToken)
         return
       }
       // A not-found custom_id means the control was never registered or has

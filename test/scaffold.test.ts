@@ -121,10 +121,24 @@ describe('package scaffold', () => {
     })
   })
 
+  it('boots without the systemPrompt service and logs one guardrail service-absent diagnostic', async () => {
+    // ISSUE-8 / #12: the guardrail context discovers systemPrompt through the
+    // same optional ctx.get as the shipped guidance, so a host without the
+    // service boots and records exactly one absence instead of throwing.
+    const { ctx } = fakeHostContext()
+    expect(() => { apply(ctx as never) }).not.toThrow()
+
+    await vi.waitFor(() => {
+      const events = ctx.logger.debug.mock.calls.map(([message]) => message as { event?: string })
+      expect(events.filter(message => message.event === 'discord_guardrail_service_absent')).toHaveLength(1)
+    })
+  })
+
   it('registers the guidance section and gates it on the live binding table', async () => {
     // The wiring half of ISSUE-3: registration goes through ctx.effect, the
     // gate reads the live settings snapshot, and membership is re-derived
-    // from the thread-binding table on every assembly (RT-03).
+    // from the thread-binding table on every assembly (RT-03). The guardrail
+    // (ISSUE-8) registers a second, independent context in the same assembly.
     const contributions: DshSystemPromptContribution[] = []
     const systemPrompt: DshSystemPromptFace = {
       context: (contribution) => {
@@ -135,9 +149,8 @@ describe('package scaffold', () => {
     const { ctx, domain } = fakeHostContext({ systemPrompt, boundSessionIds: ['session-discord'] })
     apply(ctx as never, { ...DEFAULT_DISCORD_SETTINGS, enabled: true } as never)
 
-    await vi.waitFor(() => { expect(contributions).toHaveLength(1) })
-    const contribution = contributions[0]
-    expect(contribution?.name).toBe('discord:channel-guidance')
+    await vi.waitFor(() => { expect(contributions).toHaveLength(2) })
+    const contribution = contributions.find(item => item.name === 'discord:channel-guidance')
     expect(contribution?.order).toBe(220)
     const text = contribution?.text
     if (typeof text !== 'function') throw new Error('guidance text callback missing')
@@ -146,9 +159,18 @@ describe('package scaffold', () => {
     expect(bound).toContain('Discord')
     expect(text({ agent: { session: { id: 'session-web' } } })).toBe('')
 
+    // The guardrail context is present, bound-only, literal order 221.
+    const guardrail = contributions.find(item => item.name === 'discord:orchestrator-guardrail')
+    expect(guardrail?.order).toBe(221)
+    const guardrailText = guardrail?.text
+    if (typeof guardrailText !== 'function') throw new Error('guardrail text callback missing')
+    expect(guardrailText({ agent: { session: { id: 'session-discord' } } })).toContain('orchestrator')
+    expect(guardrailText({ agent: { session: { id: 'session-web' } } })).toBe('')
+
     // Retire the binding: the very next assembly sees the live table without
-    // the session, so the directive stops (a cached reverse set would leak).
+    // the session, so both directives stop (a cached reverse set would leak).
     domain.table(THREAD_BINDINGS_TABLE).rows.clear()
     expect(text({ agent: { session: { id: 'session-discord' } } })).toBe('')
+    expect(guardrailText({ agent: { session: { id: 'session-discord' } } })).toBe('')
   })
 })

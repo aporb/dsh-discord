@@ -14,19 +14,20 @@ import { DISCORD_MESSAGE_LIMIT } from './splitter.js'
 
 export interface AnswerDeliveryPort {
   editHead(request: { messageId: string; content: string }): Promise<
-    | { outcome: 'completed' }
+    | { outcome: 'completed'; messageId?: string }
     | { outcome: 'rate-limited'; retryAfterMs: number }
     | { outcome: 'failed' }
   >
   sendContinuation(request: { index: number; content: string }): Promise<
-    | { outcome: 'completed' }
+    | { outcome: 'completed'; messageId?: string }
     | { outcome: 'failed' }
   >
 }
 
+/** The last message this finalize actually delivered (TTS-3 turn-end attach). */
 export type FinalizeResult =
-  | { outcome: 'finalized'; editedHead: boolean; continuations: number }
-  | { outcome: 'partial'; editedHead: boolean; continuations: number }
+  | { outcome: 'finalized'; editedHead: boolean; continuations: number; lastMessageId?: string }
+  | { outcome: 'partial'; editedHead: boolean; continuations: number; lastMessageId?: string }
   | { outcome: 'skipped'; reason: 'already-finalized' }
 
 export interface AnswerFinalizer {
@@ -71,11 +72,17 @@ export function createAnswerFinalizer(deps: {
       // Head: edit until the port completes; a rate-limited port backs off
       // here, within a bounded budget so the loop cannot spin forever.
       let editedHead = false
+      // The head's resolved id: when the finalize itself created the head
+      // (messageId === ''), the port's fresh send returns it here.
+      let lastMessageId: string | undefined
       let rateLimitedAttempts = 0
       for (;;) {
         const edited = await deps.delivery.editHead({ messageId: deps.headMessageId, content: pieces[0] ?? '' })
         if (edited.outcome === 'completed') {
           editedHead = true
+          // The port reports the id it edited/sent; the live adapter always
+          // supplies it (the head's own id, or the fresh send's id).
+          lastMessageId = edited.messageId
           break
         }
         if (edited.outcome === 'rate-limited') {
@@ -100,13 +107,24 @@ export function createAnswerFinalizer(deps: {
         const sentOutcome = await deps.delivery.sendContinuation({ index, content })
         if (sentOutcome.outcome !== 'completed') {
           finalized = true
-          return { outcome: 'partial', editedHead, continuations: sent }
+          return {
+            outcome: 'partial',
+            editedHead,
+            continuations: sent,
+            ...(lastMessageId === undefined ? {} : { lastMessageId }),
+          }
         }
+        if (sentOutcome.messageId !== undefined) lastMessageId = sentOutcome.messageId
         sent += 1
       }
 
       finalized = true
-      return { outcome: 'finalized', editedHead, continuations: sent }
+      return {
+        outcome: 'finalized',
+        editedHead,
+        continuations: sent,
+        ...(lastMessageId === undefined ? {} : { lastMessageId }),
+      }
     },
   }
 }

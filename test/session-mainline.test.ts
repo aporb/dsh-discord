@@ -7,7 +7,8 @@
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { createSessionMainline, type MainlineFileCollector, type MainlineImageCollector } from '../src/features/session-mainline.js'
+import { createSessionMainline, type MainlineFileCollector, type MainlineImageCollector, type MainlineWireAudio } from '../src/features/session-mainline.js'
+import type { MainlineVoiceCollector } from '../src/features/voice-notes.js'
 import { createThreadCreationFlow, type DiscordThreadPort } from '../src/features/thread-creation.js'
 import { createSessionCreationFlow, type DshSessionPort } from '../src/features/session-creation.js'
 import { createPromptSubmissionFlow, type DshPromptPort } from '../src/features/prompt-submission.js'
@@ -32,6 +33,7 @@ interface Fixture {
   }>
   collectCalls: Array<{ attachments: ReadonlyArray<{ url: string; declaredSize: number; contentType: string }> }>
   fileCalls: Array<{ attachments: ReadonlyArray<{ url: string; filename: string; declaredSize: number; contentType: string }> }>
+  voiceCalls: Array<{ messageId: string; threadId: string; audio: ReadonlyArray<MainlineWireAudio>; text: string }>
   threadRequests: Array<{ threadName: string }>
   threadBindings: Map<string, ThreadBinding>
   turnTracker: ReturnType<typeof createTurnTracker>
@@ -45,6 +47,7 @@ function createFixture(options: {
   submit?: DshPromptPort['submit']
   collect?: MainlineImageCollector['collect']
   collectFiles?: MainlineFileCollector['collect']
+  voice?: MainlineVoiceCollector['collect']
 } = {}): Fixture {
   const intents = createIntentStore(createKvTableStub())
   const threadTable = createKvTableStub<ThreadBinding>()
@@ -92,6 +95,17 @@ function createFixture(options: {
       return Promise.resolve({ outcome: 'collected', texts: request.attachments.map(attachment => `FILE-TEXT:${attachment.filename}`) })
     }),
   }
+  const voiceCalls: Fixture['voiceCalls'] = []
+  const voice: MainlineVoiceCollector['collect'] = options.voice ?? (request => {
+    voiceCalls.push(request)
+    return Promise.resolve({
+      outcome: 'collected',
+      prompt: `VOICE:${request.messageId}`,
+      transcript: `VOICE:${request.messageId}`,
+      audioSeconds: 1,
+      inferenceSeconds: 0.1,
+    })
+  })
   const turnTracker = createTurnTracker()
   const mainline = createSessionMainline({
     threads: createThreadCreationFlow({ intents, discord: threads, nowMs: () => 1_000 }),
@@ -104,11 +118,18 @@ function createFixture(options: {
     turns: turnTracker,
     images,
     files,
+    voice: { collect: request => {
+      // The default fake records its calls even when a test overrides collect.
+      if (options.voice === undefined) return voice(request)
+      voiceCalls.push(request)
+      return options.voice(request)
+    } },
   })
   return {
     promptCalls,
     collectCalls,
     fileCalls,
+    voiceCalls,
     threadRequests,
     threadBindings: threadTable as unknown as Map<string, ThreadBinding>,
     turnTracker,
@@ -493,5 +514,92 @@ describe('session mainline with images (16.50)', () => {
       requestId: 'discord:m-img-4',
       images: [{ mediaType: 'image/png', base64: 'cG5n' }],
     })
+  })
+})
+
+describe('session mainline voice continuations (ISSUE-6 / #10)', () => {
+  const WIRE_AUDIO: MainlineWireAudio = {
+    url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+    filename: 'voice-message.ogg',
+    declaredSize: 36_000,
+    contentType: 'audio/ogg',
+    durationSecs: 3.04,
+  }
+
+  function continuation(overrides: Record<string, unknown> = {}) {
+    return {
+      applicationId: APP,
+      guildId: GUILD,
+      threadId: 'thread-1',
+      sessionId: 'sess-1',
+      messageId: 'm-voice',
+      prompt: '',
+      ...overrides,
+    }
+  }
+
+  it('collects a voice note before submission and submits the transcript prompt once', async () => {
+    const f = createFixture()
+    const result = await f.mainline.continueInThread(continuation({ voice: [WIRE_AUDIO] }))
+    expect(result).toEqual({ outcome: 'queued' })
+    expect(f.voiceCalls).toEqual([{
+      messageId: 'm-voice',
+      threadId: 'thread-1',
+      audio: [WIRE_AUDIO],
+      text: '',
+    }])
+    expect(f.promptCalls).toHaveLength(1)
+    expect(f.promptCalls[0]?.prompt).toBe('VOICE:m-voice')
+    expect(f.turnTracker.active('sess-1')?.requestId).toBe('discord:m-voice')
+  })
+
+  it('maps voice failures to first-class outcomes without submitting a prompt', async () => {
+    const failed = createFixture({ voice: () => Promise.resolve({ outcome: 'voice-failed', reason: 'too-long' }) })
+    expect(await failed.mainline.continueInThread(continuation({ voice: [WIRE_AUDIO] })))
+      .toEqual({ outcome: 'voice-failed', reason: 'too-long' })
+    expect(failed.promptCalls).toHaveLength(0)
+
+    const unavailable = createFixture({ voice: () => Promise.resolve({ outcome: 'voice-unavailable', reason: 'service-absent' }) })
+    expect(await unavailable.mainline.continueInThread(continuation({ messageId: 'm-voice-2', voice: [WIRE_AUDIO] })))
+      .toEqual({ outcome: 'voice-unavailable', reason: 'service-absent' })
+    expect(unavailable.promptCalls).toHaveLength(0)
+  })
+
+  it('serializes all thread continuations: a later text message never overtakes a slow voice note', async () => {
+    let releaseVoice!: () => void
+    const voiceGate = new Promise<void>((resolve) => { releaseVoice = resolve })
+    const f = createFixture({
+      voice: async (request) => {
+        await voiceGate
+        return {
+          outcome: 'collected',
+          prompt: `VOICE:${request.messageId}`,
+          transcript: `VOICE:${request.messageId}`,
+          audioSeconds: 1,
+          inferenceSeconds: 0.1,
+        }
+      },
+    })
+    const voiceTurn = f.mainline.continueInThread(continuation({ voice: [WIRE_AUDIO] }))
+    const textTurn = f.mainline.continueInThread(continuation({ messageId: 'm-text', prompt: 'later text' }))
+
+    // The text continuation is queued behind the voice note, not submitted.
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    expect(f.promptCalls).toHaveLength(0)
+
+    releaseVoice()
+    expect(await voiceTurn).toEqual({ outcome: 'queued' })
+    expect(await textTurn).toEqual({ outcome: 'queued' })
+    expect(f.promptCalls.map(call => call.prompt)).toEqual(['VOICE:m-voice', 'later text'])
+  })
+
+  it('a voice failure does not block the text continuation queued behind it', async () => {
+    const f = createFixture({ voice: () => Promise.resolve({ outcome: 'voice-failed', reason: 'unsupported-codec' }) })
+    const voiceTurn = f.mainline.continueInThread(continuation({ voice: [WIRE_AUDIO] }))
+    const textTurn = f.mainline.continueInThread(continuation({ messageId: 'm-text', prompt: 'keep going' }))
+    expect(await voiceTurn).toEqual({ outcome: 'voice-failed', reason: 'unsupported-codec' })
+    expect(await textTurn).toEqual({ outcome: 'queued' })
+    expect(f.promptCalls).toHaveLength(1)
+    expect(f.promptCalls[0]?.prompt).toBe('keep going')
   })
 })

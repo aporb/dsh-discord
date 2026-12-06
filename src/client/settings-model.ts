@@ -56,12 +56,19 @@ export function createSettingsDraft(
     modelSelectOperatorOnly: value.modelSelectOperatorOnly ?? false,
     permissionSelectOperatorOnly: value.permissionSelectOperatorOnly ?? true,
     // Carried only because DiscordSettings requires them; the card has no
-    // control for either flag (ISSUE-2/ISSUE-3 control them through the
-    // profile patch).
+    // control for any of these flags (the profile patch controls them). The
+    // carries mirror the settings.ts defaults so the draft is truthful and a
+    // saved override is preserved; the card save path cannot flip them.
     discordGuidance: value.discordGuidance ?? true,
-    fileDelivery: value.fileDelivery ?? { enabled: false },
+    // Advisory single-orchestrator guardrail (ISSUE-8): same carry, no control.
+    orchestratorGuardrail: value.orchestratorGuardrail ?? true,
+    fileDelivery: value.fileDelivery ?? { enabled: true },
+    // Same carry: voice input has no card control this run (ISSUE-6 / #10).
+    voiceInput: value.voiceInput ?? { enabled: true },
     // Same: no card control for terminal notifications this run (ISSUE-4).
     terminalNotifications: value.terminalNotifications ?? true,
+    // ISSUE-7 carry only: the card has no TTS control (profile patch + reload).
+    tts: value.tts ?? { enabled: false, engine: 'say', voice: 'Ava (Premium)', lengthCap: 1200 },
   }
   const draft = { ...complete } as unknown as DiscordSettingsDraft
   for (const field of ID_FIELDS) {

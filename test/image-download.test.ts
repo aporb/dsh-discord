@@ -7,7 +7,13 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createHttpFetchPort, fetchSafeImage, validateImageUrl, type HttpFetchPort } from '../src/features/image-download.js'
+import {
+  createHttpFetchPort,
+  fetchSafeAttachment,
+  fetchSafeImage,
+  validateImageUrl,
+  type HttpFetchPort,
+} from '../src/features/image-download.js'
 
 interface StubResponse {
   status?: number
@@ -149,5 +155,90 @@ describe('createHttpFetchPort (production fetch boundary)', () => {
     expect(result.status).toBe(404)
     expect(result.contentType).toBeUndefined()
     expect(result.body).toBeUndefined()
+  })
+})
+
+const VOICE_MEDIA_TYPES: ReadonlySet<string> = new Set(['audio/ogg', 'audio/opus', 'audio/mp4'])
+
+describe('fetchSafeAttachment (generic, voice-capable)', () => {
+  it('accepts the caller media types only: audio for voice, images for images', async () => {
+    const audio = fetchPort({ status: 200, contentType: 'audio/ogg; codecs=opus' })
+    expect(await fetchSafeAttachment(audio, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 4 * 1024 * 1024,
+    })).toMatchObject({ outcome: 'downloaded', mediaType: 'audio/ogg' })
+
+    const wrongType = fetchPort({ status: 200, contentType: 'image/png' })
+    expect(await fetchSafeAttachment(wrongType, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 4 * 1024 * 1024,
+    })).toEqual({ outcome: 'unsupported-media-type' })
+  })
+
+  it('refuses a foreign host or a redirect off the allowlist without leaking the fetch', async () => {
+    const port = fetchPort({ status: 200 })
+    expect(await fetchSafeAttachment(port, {
+      url: 'https://evil.example.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 1024,
+    })).toEqual({ outcome: 'rejected-host' })
+    expect(port.fetchMock).not.toHaveBeenCalled()
+
+    const redirecting = fetchPort({ status: 302, location: 'https://evil.example.com/voice.ogg' })
+    expect(await fetchSafeAttachment(redirecting, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 1024,
+    })).toEqual({ outcome: 'rejected-host' })
+    expect(redirecting.fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('enforces the declared and actual byte caps', async () => {
+    const port = fetchPort({ status: 200, contentType: 'audio/ogg', body: new Uint8Array([1, 2, 3]) })
+    expect(await fetchSafeAttachment(port, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 100,
+      declaredBytes: 101,
+    })).toEqual({ outcome: 'too-large' })
+    expect(port.fetchMock).not.toHaveBeenCalled()
+
+    expect(await fetchSafeAttachment(port, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 2,
+    })).toEqual({ outcome: 'too-large' })
+  })
+
+  it('stops a download when the caller aborts', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const port = fetchPort({ status: 200, contentType: 'audio/ogg' })
+    expect(await fetchSafeAttachment(port, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 1024,
+      signal: preAborted.signal,
+    })).toEqual({ outcome: 'aborted' })
+    expect(port.fetchMock).not.toHaveBeenCalled()
+
+    const controller = new AbortController()
+    const hanging: HttpFetchPort = {
+      fetch: (_url: string, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        })
+      }),
+    }
+    const pending = fetchSafeAttachment(hanging, {
+      url: 'https://cdn.discordapp.com/voice.ogg',
+      allowedMediaTypes: VOICE_MEDIA_TYPES,
+      maxBytes: 1024,
+      signal: controller.signal,
+    })
+    controller.abort()
+    expect(await pending).toEqual({ outcome: 'aborted' })
   })
 })

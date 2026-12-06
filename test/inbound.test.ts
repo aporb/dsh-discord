@@ -31,6 +31,25 @@ function messageDispatch(payload: Record<string, unknown>): GatewayDispatch {
   return { t: 'MESSAGE_CREATE', d: payload }
 }
 
+/** One wire attachment record (the shape Discord posts). */
+function wireAttachment(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: '888888888888888888',
+    filename: 'voice-message.ogg',
+    size: 36_000,
+    content_type: 'audio/ogg',
+    url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+    ...overrides,
+  }
+}
+
+/** Parse one message payload and return its declared audio list. */
+function parsedAudio(payload: Record<string, unknown>) {
+  const result = parseGatewayDispatch(messageDispatch(messagePayload(payload)), SELF_USER_ID)
+  if (!result.accepted || result.event.kind !== 'message') throw new Error('message not accepted')
+  return result.event.audio
+}
+
 describe('isDiscordSnowflake', () => {
   it('accepts 17-20 digit numeric strings only', () => {
     expect(isDiscordSnowflake('12345678901234567')).toBe(true)
@@ -87,6 +106,8 @@ describe('parseGatewayDispatch', () => {
         repliedToId: undefined,
         images: [],
         files: [],
+        audio: [],
+        isVoiceMessage: false,
       },
     })
   })
@@ -429,5 +450,70 @@ describe('message non-image attachments (16.114)', () => {
   it('normalizes to an empty list when the field is absent or malformed', () => {
     expect(parsedFiles({})).toEqual([])
     expect(parsedFiles({ attachments: 'garbage' })).toEqual([])
+  })
+
+  it('carries a voice-message OGG attachment as audio, not as an unsupported file', () => {
+    const result = parseGatewayDispatch(messageDispatch(messagePayload({
+      content: '',
+      type: 0,
+      flags: 8192,
+      attachments: [wireAttachment()],
+    })), SELF_USER_ID)
+    expect(result.accepted).toBe(true)
+    if (!result.accepted || result.event.kind !== 'message') return
+    expect(result.event.audio).toEqual([{
+      url: 'https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=abc',
+      filename: 'voice-message.ogg',
+      declaredSize: 36_000,
+      contentType: 'audio/ogg',
+    }])
+    expect(result.event.isVoiceMessage).toBe(true)
+    // Audio is never carried in the unsupported-file list.
+    expect(result.event.files).toEqual([])
+  })
+
+  it('keeps audio metadata (declared duration, voice-message flag) and skips malformed audio entries', () => {
+    const audio = parsedAudio({
+      content: '',
+      type: 0,
+      flags: 8192,
+      attachments: [
+        wireAttachment({ duration_secs: 3.04 }),
+        'not-a-record',
+        wireAttachment({ id: '888888888888888889', url: '' }),
+        wireAttachment({ id: '888888888888888890', size: '36000' }),
+        wireAttachment({ id: '888888888888888891', content_type: 'audio/x-m4a', filename: 'note.m4a' }),
+      ],
+    })
+    expect(audio).toHaveLength(2)
+    expect(audio[0]).toMatchObject({ filename: 'voice-message.ogg', durationSecs: 3.04 })
+    // audio/x-m4a is normalized onto the supported audio/mp4 alias.
+    expect(audio[1]).toMatchObject({ filename: 'note.m4a', contentType: 'audio/mp4' })
+    // The voice-message flag is advisory only; classification is by media type.
+    const unflagged = parseGatewayDispatch(messageDispatch(messagePayload({
+      content: '',
+      type: 0,
+      attachments: [wireAttachment()],
+    })), SELF_USER_ID)
+    if (!unflagged.accepted || unflagged.event.kind !== 'message') throw new Error('message not accepted')
+    expect(unflagged.event.isVoiceMessage).toBe(false)
+    expect(unflagged.event.audio).toHaveLength(1)
+  })
+
+  it('does not classify images or text files as audio', () => {
+    const result = parseGatewayDispatch(messageDispatch(messagePayload({
+      content: '',
+      type: 0,
+      attachments: [
+        wireAttachment({ id: '888888888888888901', filename: 'chart.png', content_type: 'image/png' }),
+        wireAttachment({ id: '888888888888888902', filename: 'notes.txt', content_type: 'text/plain; charset=utf-8' }),
+        wireAttachment({ id: '888888888888888903', filename: 'clip.mp4', content_type: 'video/mp4' }),
+      ],
+    })), SELF_USER_ID)
+    if (!result.accepted || result.event.kind !== 'message') throw new Error('message not accepted')
+    expect(result.event.audio).toEqual([])
+    expect(result.event.images).toHaveLength(1)
+    expect(result.event.files).toHaveLength(2)
+    expect(result.event.files.find(file => file.filename === 'clip.mp4')?.textCapable).toBe(false)
   })
 })
